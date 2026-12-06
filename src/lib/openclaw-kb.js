@@ -67,7 +67,7 @@ OpenClaw 是开源个人 AI 助手平台，核心组件：
 | \`openclaw channels login\` | 登录渠道（如 WhatsApp QR） |
 | \`openclaw pairing list <channel>\` | 列出配对请求 |
 | \`openclaw pairing approve <channel> <code>\` | 批准配对 |
-| \`openclaw configure --section web\` | 配置 Web 搜索（Brave API） |
+| \`openclaw configure --section web\` | 配置 Web 搜索（Brave / Parallel 等） |
 | \`openclaw config set <key> <value>\` | 设置单个配置项 |
 | \`openclaw logs\` | 查看日志 |
 | \`openclaw service start/stop/restart\` | 管理后台服务 |
@@ -76,6 +76,13 @@ OpenClaw 是开源个人 AI 助手平台，核心组件：
 ## 四、配置文件（openclaw.json）
 配置位于 \`~/.openclaw/openclaw.json\`，JSON5 格式（支持注释和尾逗号）。
 不存在时使用安全默认值。严格 schema 验证，未知键会阻止启动。
+
+### Web 搜索插件
+- Parallel Web Search 插件 id 为 \`parallel\`，目录为 \`extensions/parallel\`
+- 免费候选 provider 为 \`parallel-free\`；正式 Parallel Search provider 为 \`parallel\`
+- API Key 环境变量：\`PARALLEL_API_KEY\`
+- 配置路径：\`plugins.entries.parallel.config.webSearch.apiKey\` / \`plugins.entries.parallel.config.webSearch.baseUrl\`
+- QMD 查询重排序开关：\`memory.qmd.rerank\`
 
 ### 最小配置示例
 \`\`\`json5
@@ -97,7 +104,7 @@ OpenClaw 是开源个人 AI 助手平台，核心组件：
 - **agents.defaults.workspace** — 默认工作区路径
 - **agents.defaults.model.primary** — 默认模型（格式 "provider/model"）
 - **agents.defaults.sandbox** — 沙箱配置（mode: "off"|"non-main"|"all"）
-- **agents.list[]** — 多 Agent 配置（id, name, workspace, model, identity, groupChat, sandbox）
+- **agents.list[] / agents.entries{}** — 多 Agent 配置（7.x 数组 / 8.1+ keyed 注册表；含 name, workspace, model, identity, groupChat, sandbox）
 - **channels.whatsapp** — WhatsApp（allowFrom, groups, dmPolicy, accounts）
 - **channels.telegram** — Telegram Bot
 - **channels.discord** — Discord Bot
@@ -185,7 +192,7 @@ iwr -useb https://openclaw.ai/install.ps1 | iex
 \`\`\`bash
 npm install -g openclaw@latest
 \`\`\`
-**前置条件：** Node.js >= 22
+**前置条件：** Node.js >= 22.19.0
 
 ## 九、后台服务
 - **macOS**：launchd 服务（openclaw 应用管理）
@@ -219,36 +226,16 @@ npm install -g openclaw@latest
 7. WhatsApp 不回消息 → 检查配对是否已 approve
 8. 认证错误 → 检查 auth-profiles.json 或重新 \`openclaw onboard\`
 
-## 十二、晴辰云 AI 模型服务
-晴辰云为 ClawPanel 用户提供 AI 模型调用服务，通过每日签到和邀请好友即可获取免费额度。
+## 十二、模型接入
 
-### 核心信息
-- **API 网关地址**：https://gpt.qt.cool/v1
-- **支持接口**：/v1/chat/completions、/v1/responses（OpenAI 兼容）
-- **支持模型**：多种顶级 AI 模型（具体可用模型以平台实时列表为准）
-- **免费额度**：每日签到领取免费模型测试额度，邀请好友可获得额外奖励
-- **付费优惠**：低至官方价 2-3 折，不满意随时可退
-- **用户后台**：https://gpt.qt.cool/user（查看用量、管理密钥）
+### 桌面客户端：官网账户与官方模型
+1. 打开侧栏「官网账户」，登录并连接本机。
+2. 进入「晴辰助手」，将模型通道切换为「官方模型」，选择可用模型后开始对话。
+3. 官方模型与可用积分以当前官网账户返回的状态为准；未连接账户时先完成连接。
 
-### 官方入口
-- **ClawPanel 官网**：https://claw.qt.cool/
-- **GPT-AI 网关官网**：https://gpt.qt.cool/
-- **每日签到页**：https://gpt.qt.cool/checkin
-- **用户后台**：https://gpt.qt.cool/user
-- **晴辰导航站**：https://qt.cool/
-
-### 获取密钥
-1. 前往 https://gpt.qt.cool/checkin 每日签到领取免费额度
-2. 邀请好友可获得额外奖励额度
-3. 在用户后台获取 API Key
-
-### 接入方式
-已兼容 OpenAI API 的项目，只需替换：
-1. Base URL → https://gpt.qt.cool/v1
-2. API Key → 签到获取的密钥
-即可完成接入。
-
-### 在 ClawPanel 中配置
-- **助手设置**：打开 AI 助手设置 → 模型配置 → 输入密钥后点击「接入」
-- **模型配置页**：进入模型配置 → 输入密钥后点击「获取模型列表」添加模型
+### Web 与自有 API Key
+Web 模式通过自有 API Key 接入模型；桌面客户端也保留自有 Key 通道。
+- **模型渠道**：选择服务商预设或「自定义」，填写 Base URL、API 类型与 API Key，获取或填写模型列表，再按需同步到目标引擎或助手。
+- **助手设置**：填写接口地址、API 类型、API Key 与模型，可获取模型列表并测试连接；在助手中选择自有 Key 通道使用。
+- **已有配置**：继续使用、编辑或导入已有服务商配置，无需因为切换模型通道而删除原模型、Key 或对话历史。
 `.trim()

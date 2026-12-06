@@ -3,13 +3,24 @@
  *
  * 协议流程（直连模式）：
  * 1. 连接 ws://host/ws?token=xxx
- * 2. Gateway 发 connect.challenge（带 nonce）
+ * 2. Gateway 发 connect.challenge（带 nonce，新版另带 ts）
  * 3. 客户端调用 Tauri 后端生成 Ed25519 签名的 connect frame
  * 4. Gateway 返回 connect 响应（带 snapshot）
  * 5. 从 snapshot.sessionDefaults.mainSessionKey 获取 sessionKey
  * 6. 开始正常通信
  */
-import { api } from './tauri-api.js'
+import { api, isTauriRuntime } from './tauri-api.js'
+import { t } from './i18n.js'
+import { KERNEL_TARGET } from './feature-catalog.js'
+import {
+  OPENCLAW_PROTOCOL_PREFERRED_RANGE,
+  OPENCLAW_PROTOCOL_RANGE,
+  isDeviceAuthDetailCode,
+  isDeviceAuthReason,
+  isProtocolIncompatDetailCode,
+  isProtocolIncompatReason,
+  sendChatAfterStartup,
+} from './openclaw-gateway-compat.js'
 
 export function uuid() {
   if (crypto.randomUUID) return crypto.randomUUID()
@@ -29,12 +40,53 @@ const MESSAGE_CACHE_SIZE = 100
 // Gateway 启动前的初始重连延迟（更长，给 Gateway 充足的重启/初始化时间）
 const INITIAL_RECONNECT_DELAY = 10000
 
+/**
+ * 判断 RPC 错误是否为「method 不被当前 Gateway 支持」类型。
+ * 用于跨内核兼容降级：老内核没有的新 RPC 应该被静默吃掉，而不是 toast 给小白用户。
+ *
+ * 上游 Gateway 错误码可能是：METHOD_NOT_FOUND / UNKNOWN_METHOD / UNKNOWN_RPC / NOT_IMPLEMENTED
+ * 错误消息可能包含 "method ... not found" / "unknown method" / "no handler"
+ */
+function isMethodUnsupportedError(err) {
+  if (!err) return false
+  const code = String(err.code || '').toUpperCase()
+  if (
+    code === 'METHOD_NOT_FOUND' ||
+    code === 'UNKNOWN_METHOD' ||
+    code === 'UNKNOWN_RPC' ||
+    code === 'NOT_IMPLEMENTED' ||
+    code === 'UNSUPPORTED'
+  ) return true
+  const msg = String(err.message || '').toLowerCase()
+  if (/method\s+.*\s+not\s+(found|implemented|supported)/.test(msg)) return true
+  if (/unknown\s+(method|rpc|handler)/.test(msg)) return true
+  if (/no\s+handler\s+for/.test(msg)) return true
+  return false
+}
+
+/**
+ * 构造「Gateway 内核过旧、不支持当前握手协议」的友好提示文案。
+ * 直接读 feature-catalog 的 KERNEL_TARGET 常量，避免循环依赖 kernel.js。
+ */
+function kernelTooOldMessage() {
+  const recommended =
+    KERNEL_TARGET?.openclaw?.official ||
+    KERNEL_TARGET?.openclaw?.chinese ||
+    '2026.5.x'
+  return t('kernel.tooOldForProtocol', { recommended })
+}
+
+function deviceAuthFailedMessage(detail = '') {
+  return t('kernel.deviceAuthFailed', { detail: detail || 'DEVICE_AUTH_INVALID' })
+}
+
 export class WsClient {
   constructor() {
     this._ws = null
     this._url = ''
     this._token = ''
     this._pending = new Map()
+    this._pendingChatSends = new Set()
     this._eventListeners = []
     this._statusListeners = []
     this._readyCallbacks = []
@@ -53,6 +105,7 @@ export class WsClient {
     this._wsId = 0
     this._autoPairAttempts = 0
     this._authRetryCount = 0
+    this._protocolMin = OPENCLAW_PROTOCOL_PREFERRED_RANGE.min
     this._password = ''
     this._serverVersion = null
 
@@ -68,6 +121,10 @@ export class WsClient {
     this._messageCache = new Map()
     this._cacheSize = MESSAGE_CACHE_SIZE
     this._seenMessageIds = new Set()
+
+    // 跨内核兼容：当前 Gateway 已确认不支持的 RPC method 名集合
+    // 由 requestCompat 在收到 method-not-found 类错误时填充，连接断开时清空
+    this._unsupportedMethods = new Set()
   }
 
   get connected() { return this._connected }
@@ -77,6 +134,34 @@ export class WsClient {
   get hello() { return this._hello }
   get sessionKey() { return this._sessionKey }
   get serverVersion() { return this._serverVersion }
+  /**
+   * 当前 Gateway 与 ClawPanel 协商出的握手协议版本 (3 或 4)。
+   *
+   * 注意:这里的 "协议版本" 指 Gateway WebSocket 握手帧协议 (kernel ws frame protocol),
+   * 不要与设备签名 payload 的前缀 `v3|deviceId|...` 混淆,后者是 device-signature
+   * payload 字符串格式版本,两者完全独立。
+   *
+   * 取值优先级:
+   *   1. hello payload 中显式回传的 protocol / protocolVersion / negotiatedProtocol 字段
+   *   2. 按 serverVersion 推断:OpenClaw 内核 >= 2026.5.12 → v4,否则 v3
+   *      （优先声明 4..4；新版拒绝时回退到 3..4）
+   *
+   * 未握手时返回 null。
+   */
+  get negotiatedProtocol() {
+    if (!this._hello) return null
+    const explicit = this._hello.protocol ?? this._hello.protocolVersion ?? this._hello.negotiatedProtocol
+    if (Number.isFinite(explicit)) return explicit
+    const ver = this._serverVersion
+    if (!ver) return null
+    const base = String(ver).replace(/-.*$/, '')
+    const parts = base.split('.').map(n => Number(n))
+    if (parts.length >= 3 && parts.every(Number.isFinite)) {
+      const [y, mo, d] = parts
+      if (y > 2026 || (y === 2026 && (mo > 5 || (mo === 5 && d >= 12)))) return 4
+    }
+    return 3
+  }
   get reconnectState() { return this._reconnectState }
   get reconnectAttempts() { return this._reconnectAttempts }
   get lastConnectedAt() { return this._lastConnectedAt }
@@ -94,6 +179,7 @@ export class WsClient {
       reconnectAttempts: this._reconnectAttempts,
       reconnectState: this._reconnectState,
       serverVersion: this._serverVersion,
+      negotiatedProtocol: this.negotiatedProtocol,
       missedHeartbeats: this._missedHeartbeats,
       pendingReconnect: this._pendingReconnect,
     }
@@ -114,6 +200,7 @@ export class WsClient {
     this._autoPairAttempts = 0
     this._token = token || ''
     this._password = opts.password || ''
+    this._protocolMin = OPENCLAW_PROTOCOL_PREFERRED_RANGE.min
     // 自动检测协议：如果页面通过 HTTPS 加载（反代场景），使用 wss://
     const proto = opts.secure ?? (typeof location !== 'undefined' && location.protocol === 'https:') ? 'wss' : 'ws'
     const nextUrl = `${proto}://${host}/ws?token=${encodeURIComponent(this._token)}`
@@ -147,6 +234,7 @@ export class WsClient {
     this._reconnectAttempts = 0
     this._autoPairAttempts = 0
     this._authRetryCount = 0
+    this._protocolMin = OPENCLAW_PROTOCOL_PREFERRED_RANGE.min
     this._missedHeartbeats = 0
     this._stopPing()
     this._stopHeartbeat()
@@ -258,7 +346,7 @@ export class WsClient {
           this._setConnected(false, 'error', '设备配对失败，请手动执行 openclaw pairing approve')
           return
         }
-        if (/device identity required/i.test(reason) || /device auth/i.test(reason)) {
+        if (isDeviceAuthReason(reason) || /device identity required/i.test(reason) || /device auth/i.test(reason)) {
           // 设备认证问题 → 重新配对
           if (this._autoPairAttempts < 1) {
             console.log('[ws] 设备认证问题，尝试重新配对:', e.reason)
@@ -278,7 +366,17 @@ export class WsClient {
           }, 30000)
           return
         }
-        // 其他 1008（如 invalid role、protocol mismatch）→ 显示错误
+        // 只有明确的协议协商错误才判定为内核协议不兼容。
+        // `device signature invalid` 是签名参数/时间戳错误，不能再误报为“内核过旧”。
+        if (isProtocolIncompatReason(reason)) {
+          if (this._retryWithLegacyProtocol(e.reason)) return
+          console.warn('[ws] Gateway 协议不兼容（内核过旧）:', e.reason)
+          this._intentionalClose = true
+          this._flushPending()
+          this._setConnected(false, 'error', kernelTooOldMessage())
+          return
+        }
+        // 其他 1008（如 invalid role）→ 显示错误
         console.warn('[ws] 收到 1008 关闭:', e.reason)
         this._setConnected(false, 'error', e.reason || '连接被 Gateway 拒绝')
         return
@@ -308,7 +406,8 @@ export class WsClient {
       console.log('[ws] 收到 connect.challenge')
       this._clearChallengeTimer()
       const nonce = msg.payload?.nonce || ''
-      this._sendConnectFrame(nonce)
+      const challengeTs = msg.payload?.ts
+      this._sendConnectFrame(nonce, challengeTs)
       return
     }
 
@@ -390,6 +489,52 @@ export class WsClient {
             }
         }
 
+        // 上游 5.4+：Gateway 启动期间收到的 connect 会返回 retryable UNAVAILABLE，
+        // details.reason='startup-sidecars'，附带 retryAfterMs。
+        // 这种错误对小白用户应该完全无感——按建议时间静默重试，不显示红色错误。
+        const isStartupSidecars =
+          /^UNAVAILABLE$/i.test(errCode || '') &&
+          (
+            details.reason === 'startup-sidecars' ||
+            details.code === 'startup-sidecars' ||
+            detailCode === 'STARTUP_SIDECARS' ||
+            /startup[-_]?sidecars/i.test(errMsg)
+          )
+        if (!handled && isStartupSidecars) {
+          const retryMs = Math.max(500, Math.min(details.retryAfterMs || msg.error?.retryAfterMs || 1500, 10000))
+          console.log(`[ws] Gateway 启动中 (sidecars 加载)，${retryMs}ms 后重试`)
+          // 标 reconnecting 而非 error，UI 上显示的是 spinner 不是红色叉
+          this._setConnected(false, 'reconnecting', 'Gateway 启动中...')
+          setTimeout(() => { if (!this._intentionalClose) this._doConnect() }, retryMs)
+          return
+        }
+
+        // 仅上游明确返回协议不兼容时才提示升级。
+        if (!handled && isProtocolIncompatDetailCode(detailCode)) {
+          if (this._retryWithLegacyProtocol(detailCode)) return
+          const friendly = kernelTooOldMessage()
+          this._intentionalClose = true
+          this._flushPending()
+          this._setConnected(false, 'error', friendly)
+          this._readyCallbacks.forEach(fn => {
+            try { fn(null, null, { error: true, message: friendly, detailCode, nextStep }) } catch {}
+          })
+          return
+        }
+
+        // 设备签名失败与内核版本无关。新版 Gateway 会精确校验 challenge.ts；
+        // 自动修复重试后仍失败时保留真实诊断，而不是引导用户降级/换版本。
+        if (!handled && isDeviceAuthDetailCode(detailCode)) {
+          const friendly = deviceAuthFailedMessage(detailCode)
+          this._intentionalClose = true
+          this._flushPending()
+          this._setConnected(false, 'error', friendly)
+          this._readyCallbacks.forEach(fn => {
+            try { fn(null, null, { error: true, message: friendly, detailCode, nextStep }) } catch {}
+          })
+          return
+        }
+
         // 使用 recommendedNextStep 给用户更好的提示
         const hints = {
           'retry_with_device_token': '设备令牌需要更新，请重启面板',
@@ -418,7 +563,15 @@ export class WsClient {
         this._pending.delete(msg.id)
         clearTimeout(cb.timer)
         if (msg.ok) cb.resolve(msg.payload)
-        else cb.reject(new Error(msg.error?.message || msg.error?.code || 'request failed'))
+        else {
+          const err = new Error(msg.error?.message || msg.error?.code || 'request failed')
+          err.code = msg.error?.code || null
+          err.details = msg.error?.details || null
+          err.retryable = msg.error?.retryable
+          err.retryAfterMs = msg.error?.retryAfterMs
+          err.method = cb.method || null
+          cb.reject(err)
+        }
       }
       return
     }
@@ -454,16 +607,13 @@ export class WsClient {
     this._autoPairAttempts++
     try {
       console.log('[ws] 执行自动配对（第', this._autoPairAttempts, '次）...')
-      const result = await api.autoPairDevice()
+      const result = await api.autoPairDevice(window.location.origin)
       console.log('[ws] 配对结果:', result)
 
-      // 配对后需要 reload Gateway 使 allowedOrigins 生效
-      try {
-        await api.reloadGateway()
-        console.log('[ws] Gateway 已重载')
-      } catch (e) {
-        console.warn('[ws] reloadGateway 失败（非致命）:', e)
-      }
+      // 这里只修配对文件，不自动重启 Gateway。
+      // Windows 上手动启动的 Gateway 会被 restart/stop 打断，表现为“启动后一会就停止”。
+      // Gateway 对设备配对文件按连接读取；如遇 origin 配置变更，交由用户手动重启。
+      console.log('[ws] 自动配对文件已修复，跳过自动重启 Gateway')
 
       // 修复 #160: 不调用 reconnect()（它会重置 _autoPairAttempts 导致无限循环），
       // 而是直接重连一次。如果仍然失败，_autoPairAttempts 不会被重置，不会再次触发自动修复。
@@ -495,7 +645,7 @@ export class WsClient {
         this._url = `${base}?token=${encodeURIComponent(this._token)}`
       }
       // 确保配对和 origins
-      try { await api.autoPairDevice() } catch {}
+      try { await api.autoPairDevice(window.location.origin) } catch {}
       // 3秒后重连
       setTimeout(() => {
         if (!this._intentionalClose) {
@@ -508,10 +658,17 @@ export class WsClient {
     }
   }
 
-  async _sendConnectFrame(nonce) {
+  async _sendConnectFrame(nonce, challengeTs = null) {
     this._handshaking = true
     try {
-      const frame = await api.createConnectFrame(nonce, this._token, this._password)
+      const frame = await api.createConnectFrame(
+        nonce,
+        this._token,
+        this._password,
+        challengeTs,
+        this._protocolMin,
+        OPENCLAW_PROTOCOL_PREFERRED_RANGE.max,
+      )
       if (this._ws && this._ws.readyState === WebSocket.OPEN) {
         console.log('[ws] 发送 connect frame')
         this._ws.send(JSON.stringify(frame))
@@ -522,12 +679,29 @@ export class WsClient {
     }
   }
 
+  _retryWithLegacyProtocol(reason = '') {
+    if (this._protocolMin <= OPENCLAW_PROTOCOL_RANGE.min) return false
+    this._protocolMin = OPENCLAW_PROTOCOL_RANGE.min
+    this._intentionalClose = false
+    this._clearChallengeTimer()
+    this._stopPing()
+    this._stopHeartbeat()
+    this._flushPending()
+    this._setConnected(false, 'reconnecting', '正在兼容旧版 Gateway 协议...')
+    console.warn('[ws] Gateway 拒绝 v4-only 握手，回退到 3..4:', reason)
+    this._closeWs()
+    this._doConnect()
+    return true
+  }
+
   _handleConnectSuccess(payload) {
     this._autoPairAttempts = 0
     this._authRetryCount = 0
     this._hello = payload || null
     this._snapshot = payload?.snapshot || null
-    this._serverVersion = payload?.serverVersion || null
+    this._serverVersion = payload?.serverVersion || payload?.server?.version || null
+    // 新连接 → 清空 method 降级缓存（可能换了 Gateway 版本）
+    this.resetCompatCache()
     const defaults = this._snapshot?.sessionDefaults
     if (defaults?.mainSessionKey) {
       this._sessionKey = defaults.mainSessionKey
@@ -690,26 +864,97 @@ export class WsClient {
       }
       const id = uuid()
       const timer = setTimeout(() => { this._pending.delete(id); reject(new Error('请求超时')) }, REQUEST_TIMEOUT)
-      this._pending.set(id, { resolve, reject, timer })
+      this._pending.set(id, { resolve, reject, timer, method })
       this._ws.send(JSON.stringify({ type: 'req', id, method, params }))
     })
   }
 
-  chatSend(sessionKey, message, attachments) {
+  /**
+   * 跨内核兼容版 request：
+   * - 老内核不支持的 RPC 会返回 fallback（默认 null），不抛错
+   * - 第二次起跳过实际请求，直接返回 fallback
+   * - 真实失败（网络、参数错误等）仍然 throw
+   *
+   * 用法：
+   *   const status = await wsClient.requestCompat('memory.status.deep', {})
+   *   if (status) renderRich(status); else renderBasic()
+   *
+   * @param {string} method
+   * @param {object} [params]
+   * @param {*} [fallback=null]  老内核不支持时返回此值
+   * @returns {Promise<*>}
+   */
+  async requestCompat(method, params = {}, fallback = null) {
+    if (this._unsupportedMethods.has(method)) {
+      return fallback
+    }
+    try {
+      return await this.request(method, params)
+    } catch (e) {
+      if (isMethodUnsupportedError(e)) {
+        this._unsupportedMethods.add(method)
+        console.warn(`[ws] RPC \`${method}\` 不被当前 Gateway 支持 (code=${e.code}), 已记入降级集合`)
+        return fallback
+      }
+      throw e
+    }
+  }
+
+  /**
+   * 是否已确认某 method 在当前 Gateway 上不可用
+   */
+  isMethodUnsupported(method) {
+    return this._unsupportedMethods.has(method)
+  }
+
+  /**
+   * 清空降级集合（在新连接成功时自动调用）
+   */
+  resetCompatCache() {
+    if (this._unsupportedMethods.size > 0) {
+      console.log('[ws] 清空 method 降级集合', Array.from(this._unsupportedMethods))
+    }
+    this._unsupportedMethods.clear()
+  }
+
+  async chatSend(sessionKey, message, attachments) {
     const params = { sessionKey, message, deliver: false, idempotencyKey: uuid() }
     if (attachments && attachments.length > 0) {
       params.attachments = attachments
       console.log('[ws] 发送附件:', attachments.length, '个')
       console.log('[ws] 附件详情:', attachments.map(a => ({ type: a.type, mime: a.mimeType, name: a.fileName, size: a.content?.length })))
     }
-    return this.request('chat.send', params)
+    const connection = this._wsId
+    this._pendingChatSends.add(params)
+    try {
+      return await sendChatAfterStartup(() => this.request('chat.send', params), () =>
+        this._pendingChatSends.has(params) && this._wsId === connection &&
+        !this._intentionalClose && this._gatewayReady && this._ws?.readyState === WebSocket.OPEN)
+    } finally {
+      this._pendingChatSends.delete(params)
+    }
   }
 
   chatHistory(sessionKey, limit = 200) {
     return this.request('chat.history', { sessionKey, limit })
   }
 
+  questionsList() {
+    // 2026.7 之前的内核没有 question RPC；按能力探测，而非强制升级。
+    const methods = this._hello?.features?.methods
+    if (Array.isArray(methods) && !methods.includes('question.list')) return Promise.resolve(null)
+    return this.requestCompat('question.list', {})
+  }
+
+  questionResolve(id, answers, cancel = false) {
+    // 写操作必须收到真实成功响应，不能把不支持的 RPC 当作已回答。
+    return this.request('question.resolve', cancel ? { id, cancel: true } : { id, answers })
+  }
+
   chatAbort(sessionKey, runId) {
+    for (const send of this._pendingChatSends) {
+      if (send.sessionKey === sessionKey && (!runId || send.idempotencyKey === runId)) this._pendingChatSends.delete(send)
+    }
     const params = { sessionKey }
     if (runId) params.runId = runId
     return this.request('chat.abort', params)
@@ -717,6 +962,10 @@ export class WsClient {
 
   sessionsList(limit = 50) {
     return this.request('sessions.list', { limit })
+  }
+
+  sessionsSetModel(key, model) {
+    return this.request('sessions.patch', { key, model })
   }
 
   sessionsDelete(key) {

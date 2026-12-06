@@ -2,8 +2,6 @@ use std::net::IpAddr;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-#[cfg(target_os = "windows")]
-use std::process::Command;
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -15,19 +13,33 @@ static GATEWAY_PORT_CACHE: std::sync::LazyLock<std::sync::Mutex<(u16, std::time:
 
 pub mod agent;
 pub mod assistant;
+pub mod cli_conflict;
 pub mod config;
+pub mod deepseek_harness;
 pub mod device;
 pub mod diagnose;
+pub mod engine_official;
 pub mod extensions;
 pub mod hermes;
+pub mod hermes_providers;
 pub mod logs;
+pub mod media;
 pub mod memory;
 pub mod messaging;
+pub mod model_channels;
+pub mod official_provider;
+pub mod openclaw_gateway_official;
+pub mod opencode;
 pub mod pairing;
+pub mod pi;
+pub mod platform;
+pub mod portable;
 pub mod service;
+pub mod site_api;
 pub mod skillhub;
 pub mod skills;
 pub mod update;
+mod weixin_compat;
 
 /// 默认 OpenClaw 配置目录
 /// Windows 上优先使用 USERPROFILE（与 Node.js os.homedir() 一致），
@@ -45,7 +57,10 @@ fn default_openclaw_dir() -> PathBuf {
         }
         // dirs::home_dir() 作为补充（Windows API SHGetKnownFolderPath）
         if let Some(dh) = dirs::home_dir() {
-            if !candidates.iter().any(|c| panel_path_key(c) == panel_path_key(&dh)) {
+            if !candidates
+                .iter()
+                .any(|c| panel_path_key(c) == panel_path_key(&dh))
+            {
                 candidates.push(dh);
             }
         }
@@ -54,7 +69,9 @@ fn default_openclaw_dir() -> PathBuf {
             let combined = format!("{}{}", hd.trim(), hp.trim());
             let p = PathBuf::from(&combined);
             if !combined.is_empty()
-                && !candidates.iter().any(|c| panel_path_key(c) == panel_path_key(&p))
+                && !candidates
+                    .iter()
+                    .any(|c| panel_path_key(c) == panel_path_key(&p))
             {
                 candidates.push(p);
             }
@@ -99,6 +116,11 @@ fn push_unique_panel_config_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 fn panel_config_candidate_paths() -> Vec<PathBuf> {
+    // 便携模式：只认 U 盘上的唯一候选，绝不回退主目录，
+    // 防止本机 clawpanel.json 里的绝对路径（nodePath/openclawCliPath 等）污染便携会话
+    if let Some(ctx) = portable::portable_context() {
+        return vec![ctx.panel_config_path.clone()];
+    }
     let mut paths = Vec::new();
     push_unique_panel_config_path(&mut paths, default_openclaw_dir().join("clawpanel.json"));
 
@@ -145,10 +167,18 @@ fn panel_config_candidate_paths() -> Vec<PathBuf> {
     paths
 }
 
+fn read_json_file_content(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read(path).ok()?;
+    let bytes = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &raw[3..]
+    } else {
+        &raw
+    };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
 fn read_panel_config_from(path: &std::path::Path) -> Option<serde_json::Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
+    read_json_file_content(path).and_then(|content| serde_json::from_str(&content).ok())
 }
 
 fn normalize_custom_openclaw_dir(raw: &str) -> Option<PathBuf> {
@@ -168,6 +198,10 @@ fn normalize_custom_openclaw_dir(raw: &str) -> Option<PathBuf> {
 
     if expanded.is_absolute() {
         Some(expanded)
+    } else if let Some(ctx) = portable::portable_context() {
+        // 便携模式：相对路径以 portable root 为基准（cwd 在 U 盘双击启动时不可靠），
+        // 这样 U 盘配置里可以写 "./data/openclaw" 而不怕盘符变化
+        Some(ctx.root.join(expanded))
     } else {
         std::env::current_dir().ok().map(|cwd| cwd.join(expanded))
     }
@@ -195,11 +229,17 @@ pub fn openclaw_search_paths() -> Vec<PathBuf> {
 /// 获取 OpenClaw 配置目录
 /// 优先使用 clawpanel.json 中的 openclawDir 自定义路径，不存在则回退默认 ~/.openclaw
 pub fn openclaw_dir() -> PathBuf {
+    // 便携模式下 read_panel_config_value 读的已经是 U 盘上的 clawpanel.json
+    // （见 panel_config_candidate_paths），因此自定义 openclawDir 放在便携默认值之前是安全的，
+    // 还允许高级用户在 U 盘配置里进一步自定义
     if let Some(custom) = read_panel_config_value()
         .and_then(|v| v.get("openclawDir")?.as_str().map(String::from))
         .and_then(|v| normalize_custom_openclaw_dir(&v))
     {
         return custom;
+    }
+    if let Some(ctx) = portable::portable_context() {
+        return ctx.openclaw_dir.clone();
     }
     default_openclaw_dir()
 }
@@ -223,7 +263,7 @@ pub fn gateway_listen_port() -> u16 {
 
 fn read_gateway_port_from_config() -> u16 {
     let config_path = openclaw_dir().join("openclaw.json");
-    if let Ok(content) = std::fs::read_to_string(&config_path) {
+    if let Some(content) = read_json_file_content(&config_path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(port) = val
                 .get("gateway")
@@ -267,7 +307,7 @@ pub(crate) fn windows_npm_global_prefix() -> Option<String> {
     }
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let mut cmd = Command::new("cmd");
+    let mut cmd = crate::utils::background_command("cmd");
     cmd.args(["/d", "/s", "/c", "npm config get prefix"]);
     cmd.creation_flags(CREATE_NO_WINDOW);
     if let Ok(output) = cmd.output() {
@@ -332,7 +372,7 @@ pub fn build_http_client(
     timeout: Duration,
     user_agent: Option<&str>,
 ) -> Result<reqwest::Client, String> {
-    build_http_client_opt(timeout, user_agent, true)
+    build_http_client_opt(timeout, user_agent, true, true)
 }
 
 /// 构建模型请求用的 HTTP 客户端
@@ -344,15 +384,33 @@ pub fn build_http_client_no_proxy(
     let use_proxy = read_panel_config_value()
         .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
         .unwrap_or(false);
-    build_http_client_opt(timeout, user_agent, use_proxy)
+    build_http_client_opt(timeout, user_agent, use_proxy, true)
+}
+
+pub fn build_http_client_no_proxy_no_redirect(
+    timeout: Duration,
+    user_agent: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let use_proxy = read_panel_config_value()
+        .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
+        .unwrap_or(false);
+    build_http_client_opt(timeout, user_agent, use_proxy, false)
 }
 
 fn build_http_client_opt(
     timeout: Duration,
     user_agent: Option<&str>,
     use_proxy: bool,
+    follow_redirects: bool,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(timeout).gzip(true);
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .gzip(true)
+        .brotli(true)
+        .deflate(true);
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }
@@ -434,17 +492,21 @@ fn build_enhanced_path() -> String {
     let custom_path =
         read_panel_config_value().and_then(|v| v.get("nodePath")?.as_str().map(String::from));
 
+    // 便携模式：U 盘 Node 运行时优先级最高（排在自定义 nodePath 之前）
+    let portable_node_dir = portable::portable_context()
+        .and_then(|ctx| ctx.node_dir.as_ref())
+        .map(|p| p.to_string_lossy().to_string());
+
     #[cfg(target_os = "macos")]
     {
         // 版本管理器路径优先于系统路径，确保 nvm/volta/fnm 管理的 Node.js 版本被优先检测到
+        // 注：/usr/local/bin 和 /opt/homebrew/bin 在收集完版本管理器路径后再插入（见下方）
         let mut extra: Vec<String> = vec![
             format!("{}/.nvm/current/bin", home.display()),
             format!("{}/.volta/bin", home.display()),
             format!("{}/.nodenv/shims", home.display()),
             format!("{}/n/bin", home.display()),
             format!("{}/.npm-global/bin", home.display()),
-            "/usr/local/bin".into(),
-            "/opt/homebrew/bin".into(),
         ];
         for configured in openclaw_search_paths() {
             let dir = if configured.is_file() {
@@ -466,8 +528,10 @@ fn build_enhanced_path() -> String {
         for sa_dir in config::all_standalone_dirs() {
             extra.push(sa_dir.to_string_lossy().into_owned());
         }
-        // 扫描 nvm 实际安装的版本目录（兼容无 current 符号链接的情况）
+        // 扫描 nvm/fnm 实际安装的版本目录，先收集到独立 Vec，后续插入系统路径之前
         // 按版本号倒序排列，确保最新版优先（修复 #143：v20 排在 v24 前面）
+        // 修复 #294：避免被硬编码系统路径 /usr/local/bin 等遮蔽
+        let mut version_manager_paths: Vec<String> = Vec::new();
         let nvm_versions = home.join(".nvm/versions/node");
         if nvm_versions.is_dir() {
             if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
@@ -477,7 +541,8 @@ fn build_enhanced_path() -> String {
                     .collect();
                 dirs.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
                 for entry in dirs {
-                    extra.push(entry.path().join("bin").to_string_lossy().to_string());
+                    version_manager_paths
+                        .push(entry.path().join("bin").to_string_lossy().to_string());
                 }
             }
         }
@@ -495,7 +560,7 @@ fn build_enhanced_path() -> String {
                     .collect();
                 dirs.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
                 for entry in dirs {
-                    extra.push(
+                    version_manager_paths.push(
                         entry
                             .path()
                             .join("installation/bin")
@@ -505,7 +570,14 @@ fn build_enhanced_path() -> String {
                 }
             }
         }
+        // 将 nvm/fnm 扫描结果插入到系统路径之前，确保版本管理器管理的 Node.js 优先被检测到
+        extra.extend(version_manager_paths);
+        extra.push("/usr/local/bin".into());
+        extra.push("/opt/homebrew/bin".into());
         let mut parts: Vec<&str> = vec![];
+        if let Some(ref pn) = portable_node_dir {
+            parts.push(pn.as_str());
+        }
         if let Some(ref cp) = custom_path {
             parts.push(cp.as_str());
         }
@@ -519,6 +591,7 @@ fn build_enhanced_path() -> String {
     #[cfg(target_os = "linux")]
     {
         // 版本管理器路径优先于系统路径，确保 nvm/volta/fnm 管理的 Node.js 版本被优先检测到
+        // 注：/usr/local/bin、/usr/bin、/snap/bin 在收集完版本管理器路径后再插入（见下方）
         let mut extra: Vec<String> = vec![
             format!("{}/.nvm/current/bin", home.display()),
             format!("{}/.volta/bin", home.display()),
@@ -526,9 +599,6 @@ fn build_enhanced_path() -> String {
             format!("{}/n/bin", home.display()),
             format!("{}/.npm-global/bin", home.display()),
             format!("{}/.local/bin", home.display()),
-            "/usr/local/bin".into(),
-            "/usr/bin".into(),
-            "/snap/bin".into(),
         ];
         for configured in openclaw_search_paths() {
             let dir = if configured.is_file() {
@@ -552,6 +622,8 @@ fn build_enhanced_path() -> String {
         }
         // NVM_DIR 环境变量（用户可能自定义了 nvm 安装目录）
         // 按版本号倒序排列，确保最新版优先（修复 #143：v20 排在 v24 前面）
+        // 修复 #294：先收集到 version_manager_paths，后续插入系统路径之前
+        let mut version_manager_paths: Vec<String> = Vec::new();
         let nvm_dir = std::env::var("NVM_DIR")
             .ok()
             .map(std::path::PathBuf::from)
@@ -565,7 +637,8 @@ fn build_enhanced_path() -> String {
                     .collect();
                 dirs.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
                 for entry in dirs {
-                    extra.push(entry.path().join("bin").to_string_lossy().to_string());
+                    version_manager_paths
+                        .push(entry.path().join("bin").to_string_lossy().to_string());
                 }
             }
         }
@@ -583,7 +656,7 @@ fn build_enhanced_path() -> String {
                     .collect();
                 dirs.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
                 for entry in dirs {
-                    extra.push(
+                    version_manager_paths.push(
                         entry
                             .path()
                             .join("installation/bin")
@@ -593,6 +666,11 @@ fn build_enhanced_path() -> String {
                 }
             }
         }
+        // 将 nvm/fnm 扫描结果插入到系统路径之前，确保版本管理器管理的 Node.js 优先被检测到
+        extra.extend(version_manager_paths);
+        extra.push("/usr/local/bin".into());
+        extra.push("/usr/bin".into());
+        extra.push("/snap/bin".into());
         // nodesource / 手动安装的 Node.js 可能在 /usr/local/lib/nodejs/ 下
         let nodejs_lib = std::path::Path::new("/usr/local/lib/nodejs");
         if nodejs_lib.is_dir() {
@@ -606,6 +684,9 @@ fn build_enhanced_path() -> String {
             }
         }
         let mut parts: Vec<&str> = vec![];
+        if let Some(ref pn) = portable_node_dir {
+            parts.push(pn.as_str());
+        }
         if let Some(ref cp) = custom_path {
             parts.push(cp.as_str());
         }
@@ -813,7 +894,10 @@ fn build_enhanced_path() -> String {
         }
 
         let mut parts: Vec<&str> = vec![];
-        // 用户自定义路径优先级最高
+        // 便携 Node 优先，其次用户自定义路径
+        if let Some(ref pn) = portable_node_dir {
+            parts.push(pn.as_str());
+        }
         if let Some(ref cp) = custom_path {
             parts.push(cp.as_str());
         }

@@ -5,8 +5,50 @@
 
 import { t } from './i18n.js'
 
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
+
 export function isTauriRuntime() {
   return !!window.__TAURI_INTERNALS__ || !!window.__TAURI__ || window.location?.hostname === 'tauri.localhost'
+}
+
+/** 仅打开普通网页；桌面走既有shell能力，错误交给调用页显示。 */
+export async function openExternalUrl(url) {
+  const target = new URL(url)
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) {
+    throw new Error(t('common.operationFailed'))
+  }
+  if (isTauriRuntime()) {
+    const { open } = await import('@tauri-apps/plugin-shell')
+    return open(target.href)
+  }
+  return window.open(target.href, '_blank', 'noopener,noreferrer')
+}
+
+let _tauriListenFn = null
+const _webChannelListeners = new Map()
+
+/**
+ * 安全订阅 Tauri 事件。Web 渠道操作订阅本地流式事件，其余返回 noop unsubscriber，
+ * 避免动态 import `@tauri-apps/api/event` 时触碰
+ * `window.__TAURI_INTERNALS__.transformCallback` 引发
+ * "Cannot read properties of undefined" 报错（issue #256）。
+ *
+ * 用法：
+ *   const unlisten = await safeTauriListen('hermes-install-log', e => ...)
+ *   unlisten()  // 取消订阅
+ */
+export async function safeTauriListen(event, cb) {
+  if (!isTauriRuntime()) {
+    if (!event.startsWith('channel-action-')) return () => {}
+    if (!_webChannelListeners.has(event)) _webChannelListeners.set(event, new Set())
+    _webChannelListeners.get(event).add(cb)
+    return () => _webChannelListeners.get(event)?.delete(cb)
+  }
+  if (!_tauriListenFn) {
+    const mod = await import('@tauri-apps/api/event')
+    _tauriListenFn = mod.listen
+  }
+  return _tauriListenFn(event, cb)
 }
 
 // 仅在 Node.js 后端实现的命令（Tauri Rust 不处理），强制走 webInvoke
@@ -64,6 +106,11 @@ export function clearRequestLogs() {
   _requestLogs.length = 0
 }
 
+function normalizeSiteLocale(locale) {
+  const value = String(locale || '').trim().toLowerCase()
+  return value.startsWith('zh') ? 'zh-CN' : 'en'
+}
+
 function cachedInvoke(cmd, args = {}, ttl = CACHE_TTL) {
   const key = cmd + JSON.stringify(args)
   const cached = _cache.get(key)
@@ -92,15 +139,26 @@ function cachedInvoke(cmd, args = {}, ttl = CACHE_TTL) {
 function invalidate(...cmds) {
   if (!cmds.length) {
     _cache.clear()
+    _inflight.clear()
     return
   }
   for (const [k] of _cache) {
     if (cmds.some(c => k.startsWith(c))) _cache.delete(k)
   }
+  for (const [k] of _inflight) {
+    if (cmds.some(c => k.startsWith(c))) _inflight.delete(k)
+  }
 }
 
 // 导出 invalidate 供外部使用
 export { invalidate }
+
+// 官网账户与模型只走原生命令；正文及账户状态不进入通用请求日志。
+async function platformInvoke(command, args = {}) {
+  if (!isTauriRuntime()) throw new Error('desktop_required')
+  const nativeInvoke = await getTauriInvoke()
+  return nativeInvoke('platform_call', { command, args })
+}
 
 async function invoke(cmd, args = {}) {
   const start = Date.now()
@@ -142,8 +200,50 @@ async function webInvoke(cmd, args) {
   return resp.json()
 }
 
+async function webStreamInvoke(cmd, args, onEvent, options = {}) {
+  const resp = await fetch(`/__api/${cmd}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(args || {}),
+    signal: options.signal,
+  })
+  if (resp.status === 401) {
+    if (!isTauriRuntime() && window.__clawpanel_show_login) window.__clawpanel_show_login()
+    throw new Error(t('common.loginRequired'))
+  }
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }))
+    throw new Error(data.error || `HTTP ${resp.status}`)
+  }
+  if (!resp.body) throw new Error('Streaming response is not supported by this browser')
+
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() || ''
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        const event = JSON.parse(trimmed)
+        if (typeof onEvent === 'function') onEvent(event)
+      }
+    }
+    const tail = buffer.trim()
+    if (tail && typeof onEvent === 'function') onEvent(JSON.parse(tail))
+  } finally {
+    try { reader.releaseLock() } catch {}
+  }
+}
+
 // 后端连接状态
 let _backendOnline = null // null=未检测, true=在线, false=离线
+let _backendHealth = null
 const _backendListeners = []
 
 export function onBackendStatusChange(fn) {
@@ -152,6 +252,7 @@ export function onBackendStatusChange(fn) {
 }
 
 export function isBackendOnline() { return _backendOnline }
+export function getBackendHealth() { return _backendHealth ? { ..._backendHealth } : null }
 
 function _setBackendOnline(v) {
   if (_backendOnline !== v) {
@@ -162,13 +263,26 @@ function _setBackendOnline(v) {
 
 // 后端健康检查
 export async function checkBackendHealth() {
-  if (isTauriRuntime()) { _setBackendOnline(true); return true }
+  if (isTauriRuntime()) {
+    _backendHealth = { ok: true, backendVersion: APP_VERSION, apiContractVersion: 1, compatible: true }
+    _setBackendOnline(true)
+    return true
+  }
   try {
     const resp = await fetch('/__api/health', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
-    const ok = resp.ok
+    const ct = (resp.headers.get('content-type') || '').toLowerCase()
+    if (!resp.ok || !ct.includes('application/json')) {
+      _setBackendOnline(false)
+      return false
+    }
+    const data = await resp.json().catch(() => null)
+    const compatible = data?.backendVersion === APP_VERSION && data?.apiContractVersion === 1
+    _backendHealth = data && typeof data === 'object' ? { ...data, compatible } : null
+    const ok = !!data?.ok && compatible
     _setBackendOnline(ok)
     return ok
   } catch {
+    _backendHealth = null
     _setBackendOnline(false)
     return false
   }
@@ -178,42 +292,148 @@ export async function checkBackendHealth() {
 let _reloadTimer = null
 function _debouncedReloadGateway() {
   clearTimeout(_reloadTimer)
+  if (!isTauriRuntime()) return
   _reloadTimer = setTimeout(() => { invoke('reload_gateway').catch(() => {}) }, 3000)
 }
 
 // 导出 API
 export const api = {
+  platformPublicBenefits: () => platformInvoke('public_benefits'),
+  platformGetInvitationPoster: () => platformInvoke('read_invitation_poster'),
+  platformSaveInvitationPoster: (args) => platformInvoke('save_invitation_poster', args),
+  platformSnapshot: () => platformInvoke('snapshot'),
+  platformRestore: () => platformInvoke('restore'),
+  platformLogin: (args = {}) => platformInvoke('login', args),
+  platformLoginCancel: () => platformInvoke('login_cancel'),
+  platformBind: (deviceName = '', args = {}) => platformInvoke('bind', { ...args, deviceName }),
+  platformRefresh: () => platformInvoke('refresh'),
+  platformLogout: (localOnly = false) => platformInvoke('logout', { localOnly }),
+  platformUnbind: () => platformInvoke('unbind'),
+  platformOpenMember: (section = 'account') => platformInvoke('open_member', { section }),
+  platformModels: (modelId = '') => platformInvoke('models', modelId ? { modelId } : {}),
+  platformSend: (operationId, body) => platformInvoke('send', { operationId, body }),
+  platformCancel: (operationId) => platformInvoke('cancel', { operationId }),
+  platformRecover: (operationId) => platformInvoke('recover', { operationId }),
+  // Pi：共用受管运行时，桌面 IPC / Web HTTP 提供一致的事件游标与管理接口。
+  piStatus: () => cachedInvoke('pi_call', { command: 'status' }, 2000),
+  piCall: (command, args = {}) => { if (command !== 'events') invalidate('pi_call'); return invoke('pi_call', { command, args }) },
+  piSyncProvider: ({ channelId, setDefault = false }) => { invalidate('pi_call'); return invoke('pi_call', { command: 'sync_provider', args: { channelId, setDefault } }) },
   // 服务管理（状态用短缓存，操作不缓存）
   getServicesStatus: () => cachedInvoke('get_services_status', {}, 10000),
-  startService: (label) => { invalidate('get_services_status'); return invoke('start_service', { label }) },
-  stopService: (label) => { invalidate('get_services_status'); return invoke('stop_service', { label }) },
-  restartService: (label) => { invalidate('get_services_status'); return invoke('restart_service', { label }) },
+  startService: (label) => { invalidate('get_services_status'); return invoke('start_service', { label }).finally(() => invalidate('get_services_status')) },
+  stopService: (label) => { invalidate('get_services_status'); return invoke('stop_service', { label }).finally(() => invalidate('get_services_status')) },
+  restartService: (label) => { invalidate('get_services_status'); return invoke('restart_service', { label }).finally(() => invalidate('get_services_status')) },
   claimGateway: () => { invalidate('get_services_status'); return invoke('claim_gateway') },
   probeGatewayPort: () => invoke('probe_gateway_port'),
   diagnoseGatewayConnection: () => invoke('diagnose_gateway_connection'),
   guardianStatus: () => invoke('guardian_status'),
+  checkCiaoWindowsHideBug: () => invoke('check_ciao_windowshide_bug'),
+
+  // CLI 冲突检测与隔离（PATH 中残留的非 standalone openclaw）
+  scanOpenclawPathConflicts: () => invoke('scan_openclaw_path_conflicts'),
+  quarantineOpenclawPath: (path) => invoke('quarantine_openclaw_path', { path }),
+  quarantineOpenclawPathsBulk: (paths) => invoke('quarantine_openclaw_paths_bulk', { paths }),
+  listQuarantinedOpenclaw: () => invoke('list_quarantined_openclaw'),
+  restoreQuarantinedOpenclaw: (quarantinedPath) => invoke('restore_quarantined_openclaw', { quarantinedPath }),
 
   // 配置（读缓存，写清缓存）
   getVersionInfo: () => cachedInvoke('get_version_info', {}, 30000),
   getStatusSummary: () => cachedInvoke('get_status_summary', {}, 60000),
   readOpenclawConfig: () => cachedInvoke('read_openclaw_config'),
+  openclawGatewayOfficial: (action, args = {}) => invoke('openclaw_gateway_official', { action, args }),
   calibrateOpenclawConfig: (mode = 'inherit') => { invalidate('read_openclaw_config', 'check_installation', 'list_backups', 'get_services_status', 'get_status_summary'); return invoke('calibrate_openclaw_config', { mode }).then(r => { _debouncedReloadGateway(); return r }) },
-  writeOpenclawConfig: (config) => { invalidate('read_openclaw_config'); return invoke('write_openclaw_config', { config }).then(r => { _debouncedReloadGateway(); return r }) },
+  writeOpenclawConfig: (config, opts = {}) => { invalidate('read_openclaw_config'); return invoke('write_openclaw_config', { config }).then(r => { if (opts.noReload !== true) _debouncedReloadGateway(); return r }) },
+  deleteOpenclawModelProvider: (providerKey, opts = {}) => {
+    invalidate('read_openclaw_config')
+    const config = { models: { providers: { [providerKey]: null } } }
+    return invoke('write_openclaw_config', { config }).then(r => {
+      if (opts.noReload !== true) _debouncedReloadGateway()
+      return r
+    })
+  },
   readMcpConfig: () => cachedInvoke('read_mcp_config'),
   writeMcpConfig: (config) => { invalidate('read_mcp_config'); return invoke('write_mcp_config', { config }) },
   reloadGateway: () => invoke('reload_gateway'),
-  restartGateway: () => invoke('restart_gateway'),
+  restartGateway: () => { invalidate('get_services_status'); return invoke('restart_gateway').finally(() => invalidate('get_services_status')) },
   doctorCheck: () => invoke('doctor_check'),
   doctorFix: () => invoke('doctor_fix'),
-  listOpenclawVersions: (source = 'chinese') => invoke('list_openclaw_versions', { source }),
-  upgradeOpenclaw: (source = 'chinese', version = null, method = 'auto') => invoke('upgrade_openclaw', { source, version, method }),
-  uninstallOpenclaw: (cleanConfig = false) => invoke('uninstall_openclaw', { cleanConfig }),
-  installGateway: () => invoke('install_gateway'),
-  uninstallGateway: () => invoke('uninstall_gateway'),
+  listOpenclawVersions: (source = 'official') => invoke('list_openclaw_versions', { source }),
+  // #Compat-4: 升级/卸载后 CLI 路径/版本/服务状态都可能变，一次性清掉相关前端缓存；
+  //           Rust 端已经在命令内部调用 refresh_enhanced_path + invalidate_cli_detection_cache。
+  upgradeOpenclaw: (source = 'official', version = null, method = 'auto') => {
+    invalidate('check_installation', 'check_node', 'check_git', 'get_services_status', 'get_status_summary', 'get_version_info')
+    return invoke('upgrade_openclaw', { source, version, method })
+  },
+  uninstallOpenclaw: (cleanConfig = false) => {
+    invalidate('check_installation', 'check_node', 'check_git', 'get_services_status', 'get_status_summary', 'get_version_info')
+    return invoke('uninstall_openclaw', { cleanConfig })
+  },
+  installGateway: () => { invalidate('get_services_status', 'get_status_summary'); return invoke('install_gateway') },
+  uninstallGateway: () => { invalidate('get_services_status', 'get_status_summary'); return invoke('uninstall_gateway') },
   getNpmRegistry: () => cachedInvoke('get_npm_registry', {}, 30000),
   setNpmRegistry: (registry) => { invalidate('get_npm_registry'); return invoke('set_npm_registry', { registry }) },
   testModel: (baseUrl, apiKey, modelId, apiType = null) => invoke('test_model', { baseUrl, apiKey, modelId, apiType }),
+  testModelVerbose: (baseUrl, apiKey, modelId, apiType = null) => invoke('test_model_verbose', { baseUrl, apiKey, modelId, apiType }),
   listRemoteModels: (baseUrl, apiKey, apiType = null) => invoke('list_remote_models', { baseUrl, apiKey, apiType }),
+  scanModelClientConfigs: () => invoke('scan_model_client_configs'),
+
+  // 统一模型渠道
+  readModelChannels: () => cachedInvoke('read_model_channels', {}, 5000),
+  writeModelChannels: (config) => {
+    invalidate('read_model_channels')
+    return invoke('write_model_channels', { config })
+  },
+  revealModelChannelKey: (channelId) => invoke('reveal_model_channel_key', { channelId }),
+
+  // DeepSeek Harness（回环服务；Web 与 Tauri 使用同名后端命令）
+  // 官方模型：作为普通 provider 一键接入引擎配置（凭据仍由本机代理托管）
+  officialProviderStatus: () => invoke('official_provider_status'),
+  officialProviderInstall: (engine, expected) => invoke('official_provider_install', { engine, expected }).then(result => {
+    invalidate('read_openclaw_config')
+    return result
+  }),
+  officialProviderRemove: (engine, expected) => invoke('official_provider_remove', { engine, expected }).then(result => {
+    invalidate('read_openclaw_config')
+    return result
+  }),
+  officialEngineConnect: (engine, modelId, expected = null) => invoke('official_engine_connect', { engine, modelId, expected }),
+  officialEngineAccess: async (action, args = {}) => {
+    if (!isTauriRuntime()) throw new Error('desktop_required')
+    const nativeInvoke = await getTauriInvoke()
+    return nativeInvoke('official_engine_access', { action, args })
+  },
+  officialEngineRun: (engine, input, sessionId = null, expected) => invoke('official_engine_run', { engine, input, sessionId, expected }),
+  officialEngineStatus: (engine, expected = null) => invoke('official_engine_status', { engine, expected }),
+  officialEngineDisconnect: (engine, expected) => invoke('official_engine_disconnect', { engine, expected }),
+  officialEngineCancel: (engine, expected) => invoke('official_engine_cancel', { engine, expected }),
+  dshStatus: (port = 3080) => cachedInvoke('dsh_status', { port }, 2000),
+  dshInstall: (channel = 'stable') => { invalidate('dsh_status'); return invoke('dsh_install', { channel }) },
+  dshUninstall: () => { invalidate('dsh_status'); return invoke('dsh_uninstall') },
+  dshEmbedSession: (port = 3080, storage = {}) => invoke('dsh_embed_session', { port, storage }),
+  dshStart: (port = 3080) => { invalidate('dsh_status'); return invoke('dsh_start', { port }) },
+  dshConnectOfficial: () => invoke('dsh_connect_official'),
+  dshDisconnectOfficial: (epoch) => invoke('dsh_disconnect_official', { epoch }),
+  dshStop: (port = 3080) => { invalidate('dsh_status'); return invoke('dsh_stop', { port }) },
+  dshSyncProvider: ({ channelId, setDefault = false, port = 3080 }) => {
+    invalidate('dsh_status')
+    return invoke('dsh_sync_provider', { channelId, setDefault, port })
+  },
+
+  // OpenCode（Web/Tauri 双运行时同名命令）
+  openCodeStatus: (port = 4096) => cachedInvoke('opencode_status', { port }, 2000),
+  openCodeInstall: () => { invalidate('opencode_status'); return invoke('opencode_install') },
+  openCodeCheckUpdate: () => invoke('opencode_check_update'),
+  openCodeUpdate: () => { invalidate('opencode_status'); return invoke('opencode_update') },
+  openCodeUninstall: () => { invalidate('opencode_status'); return invoke('opencode_uninstall') },
+  openCodeEmbedSession: (port = 4096, storage = {}) => invoke('opencode_embed_session', { port, storage }),
+  openCodeStart: (port = 4096) => { invalidate('opencode_status'); return invoke('opencode_start', { port }) },
+  openCodeConnectOfficial: () => invoke('opencode_connect_official'),
+  openCodeDisconnectOfficial: (epoch) => invoke('opencode_disconnect_official', { epoch }),
+  openCodeStop: (port = 4096) => { invalidate('opencode_status'); return invoke('opencode_stop', { port }) },
+  openCodeSyncProvider: ({ channelId, setDefault = false }) => {
+    invalidate('opencode_status')
+    return invoke('opencode_sync_provider', { channelId, setDefault })
+  },
 
   // Agent 管理
   listAgents: () => cachedInvoke('list_agents'),
@@ -264,7 +484,33 @@ export const api = {
   getChannelPluginStatus: (pluginId) => invoke('get_channel_plugin_status', { pluginId }),
   installQqbotPlugin: (version = null) => invoke('install_qqbot_plugin', { version }),
   installChannelPlugin: (packageName, pluginId, version = null) => invoke('install_channel_plugin', { packageName, pluginId, version }),
-  runChannelAction: (platform, action, version = null) => invoke('run_channel_action', { platform, action, version }),
+  installChannelPluginWithLogs: async (packageName, pluginId, version = null, onEvent = () => {}) => {
+    if (isTauriRuntime()) {
+      return pluginId === 'qqbot' ? api.installQqbotPlugin(version) : api.installChannelPlugin(packageName, pluginId, version)
+    }
+    let result, failure
+    await webStreamInvoke('channel_plugin_install_stream', { packageName, pluginId, version }, event => {
+      if (event.event === 'result') result = event.result
+      else if (event.event === 'error') failure = event.error
+      else onEvent(event)
+    })
+    if (failure) throw new Error(failure)
+    if (result === undefined) throw new Error('安装连接已中断，请检查插件状态后重试')
+    invalidate('list_all_plugins')
+    return result
+  },
+  runChannelAction: async (platform, action, version = null) => {
+    if (isTauriRuntime()) return invoke('run_channel_action', { platform, action, version })
+    let result, failure
+    await webStreamInvoke('channel_action_stream', { platform, action, version }, event => {
+      if (event.event === 'result') result = event.result
+      else if (event.event === 'error') failure = event.error
+      else for (const cb of _webChannelListeners.get(event.event) || []) cb({ payload: event.payload })
+    })
+    if (failure) throw new Error(failure)
+    if (result === undefined) throw new Error('渠道操作连接已中断，请检查状态后重试')
+    return result
+  },
   checkWeixinPluginStatus: () => invoke('check_weixin_plugin_status'),
 
   // Agent 渠道绑定管理
@@ -276,7 +522,24 @@ export const api = {
 
   // 面板配置 (clawpanel.json)
   getOpenclawDir: () => invoke('get_openclaw_dir'),
-  relaunchApp: () => invoke('relaunch_app'),
+  // 便携模式状态（启动期固定不变，只读）
+  getPortableStatus: () => invoke('get_portable_status'),
+  migrateToLocal: () => {
+    invalidate('get_portable_status', 'read_panel_config', 'check_installation', 'get_version_info')
+    return invoke('migrate_to_local')
+  },
+  migrateToPortable: (targetRoot) => {
+    invalidate('get_portable_status', 'read_panel_config', 'check_installation', 'get_version_info')
+    return invoke('migrate_to_portable', { targetRoot })
+  },
+  // Tauri: 重启应用进程；Web: 没有应用进程概念，刷新浏览器即可拿到新状态
+  relaunchApp: () => {
+    if (!isTauriRuntime()) {
+      try { window.location.reload() } catch {}
+      return Promise.resolve({ ok: true, mode: 'web-reload' })
+    }
+    return invoke('relaunch_app')
+  },
   readPanelConfig: () => invoke('read_panel_config'),
   writePanelConfig: (config) => { invalidate(); return invoke('write_panel_config', { config }).then(r => { invoke('invalidate_path_cache').catch(() => {}); return r }) },
   testProxy: (url) => invoke('test_proxy', { url: url || null }),
@@ -294,10 +557,12 @@ export const api = {
   checkGit: () => cachedInvoke('check_git', {}, 60000),
   scanGitPaths: () => invoke('scan_git_paths'),
   autoInstallGit: () => invoke('auto_install_git'),
+  autoInstallNode: () => invoke('auto_install_node').then(r => { invalidate('check_node', 'get_services_status'); invoke('invalidate_path_cache').catch(() => {}); return r }),
   configureGitHttps: () => invoke('configure_git_https'),
   getDeployConfig: () => cachedInvoke('get_deploy_config'),
   patchModelVision: () => invoke('patch_model_vision'),
   checkPanelUpdate: () => invoke('check_panel_update'),
+  checkSiteAnnouncements: (locale) => invoke('check_site_announcements', { locale: normalizeSiteLocale(locale) }),
   writeEnvFile: (path, config) => invoke('write_env_file', { path, config }),
 
   // 备份管理
@@ -307,10 +572,17 @@ export const api = {
   deleteBackup: (name) => { invalidate('list_backups'); return invoke('delete_backup', { name }) },
 
   // 设备密钥 + Gateway 握手
-  createConnectFrame: (nonce, gatewayToken, gatewayPassword) => invoke('create_connect_frame', { nonce, gatewayToken, gatewayPassword: gatewayPassword || null }),
+  createConnectFrame: (nonce, gatewayToken, gatewayPassword, challengeTs = null, minProtocol = 4, maxProtocol = 4) => invoke('create_connect_frame', {
+    nonce,
+    gatewayToken,
+    gatewayPassword: gatewayPassword || null,
+    challengeTs,
+    minProtocol,
+    maxProtocol,
+  }),
 
   // 设备配对
-  autoPairDevice: () => invoke('auto_pair_device'),
+  autoPairDevice: (origin = window.location.origin) => invoke('auto_pair_device', { origin: origin || null }),
   checkPairingStatus: () => invoke('check_pairing_status'),
   pairingListChannel: (channel) => invoke('pairing_list_channel', { channel }),
   pairingApproveChannel: (channel, code, notify = false) => invoke('pairing_approve_channel', { channel, code, notify }),
@@ -364,7 +636,7 @@ export const api = {
 
   // 前端热更新
   checkFrontendUpdate: () => invoke('check_frontend_update'),
-  downloadFrontendUpdate: (url, expectedHash) => invoke('download_frontend_update', { url, expectedHash: expectedHash || '' }),
+  downloadFrontendUpdate: (url, expectedHash, version) => invoke('download_frontend_update', { url, expectedHash: expectedHash || '', version: version || '' }),
   rollbackFrontendUpdate: () => invoke('rollback_frontend_update'),
   getUpdateStatus: () => invoke('get_update_status'),
 
@@ -374,6 +646,39 @@ export const api = {
   loadImage: (id) => invoke('assistant_load_image', { id }),
   deleteImage: (id) => invoke('assistant_delete_image', { id }),
 
+  // 云端媒体生成
+  readMediaConfig: () => cachedInvoke('read_media_config', {}, 10000),
+  writeMediaConfig: (config) => {
+    invalidate('read_media_config')
+    return invoke('write_media_config', { config })
+  },
+  testMediaProvider: (provider = 'volcengine') => invoke('test_media_provider', { provider }),
+  fetchMediaModels: (provider = 'volcengine') => invoke('fetch_media_models', { provider }),
+  generateImage: (request) => {
+    invalidate('list_media_jobs')
+    return invoke('generate_image', { request })
+  },
+  createVideoTask: (request) => {
+    invalidate('list_media_jobs')
+    return invoke('create_video_task', { request })
+  },
+  pollVideoTask: (jobId) => {
+    invalidate('list_media_jobs')
+    return invoke('poll_video_task', { jobId })
+  },
+  cancelMediaJob: (jobId) => {
+    invalidate('list_media_jobs')
+    return invoke('cancel_media_job', { jobId })
+  },
+  listMediaJobs: (filter = {}) => cachedInvoke('list_media_jobs', { filter }, 1000),
+  deleteMediaJob: (jobId, deleteAssets = true) => {
+    invalidate('list_media_jobs')
+    return invoke('delete_media_job', { jobId, deleteAssets })
+  },
+  revealMediaAsset: (path, root = '') => invoke('reveal_media_asset', { path, root }),
+  revealMediaOutputDir: () => invoke('reveal_media_output_dir', {}),
+  loadMediaAsset: (path, root = '') => invoke('load_media_asset', { path, root }),
+
   // Hermes Agent 管理
   checkPython: () => cachedInvoke('check_python', {}, 60000),
   checkHermes: () => cachedInvoke('check_hermes', {}, 30000),
@@ -381,25 +686,175 @@ export const api = {
   configureHermes: (provider, apiKey, model, baseUrl) => invoke('configure_hermes', { provider, apiKey, model: model || null, baseUrl: baseUrl || null }),
   hermesGatewayAction: (action) => invoke('hermes_gateway_action', { action }),
   hermesHealthCheck: () => invoke('hermes_health_check'),
+  hermesProbeGateway: (url) => invoke('hermes_probe_gateway', { url }),
+  hermesCapabilities: () => invoke('hermes_capabilities'),
   hermesApiProxy: (method, path, body, headers) => invoke('hermes_api_proxy', { method, path, body: body || null, headers: headers || null }),
-  hermesAgentRun: (input, sessionId, conversationHistory, instructions) => invoke('hermes_agent_run', { input, sessionId: sessionId || null, conversationHistory: conversationHistory || null, instructions: instructions || null }),
+  hermesAgentRun: (input, sessionId, conversationHistory, instructions, attachments) => invoke('hermes_agent_run', { input, sessionId: sessionId || null, conversationHistory: conversationHistory || null, instructions: instructions || null, attachments: attachments && attachments.length ? attachments : null }),
+  hermesAgentRunStream: (input, sessionId, conversationHistory, instructions, onEvent, options) => webStreamInvoke('hermes_agent_run_stream', { input, sessionId: sessionId || null, conversationHistory: conversationHistory || null, instructions: instructions || null }, onEvent, options),
+  // Batch 1 §D + §C-bis: 真正中断 + Approval Flow（用 run_id）
+  hermesRunStop: (runId) => invoke('hermes_run_stop', { runId }),
+  hermesRunApproval: (runId, choice) => invoke('hermes_run_approval', { runId, choice }),
+  // Batch 2 §I: 流恢复 — 查 run 状态
+  hermesRunStatus: (runId) => invoke('hermes_run_status', { runId }),
+  // Batch 1 §E: 会话消息导出（走 dashboard /api/sessions/{id}/messages）
+  hermesSessionExport: (sessionId) => invoke('hermes_session_export', { sessionId }),
+  // Batch 2 §H 基础设施: 通用 Dashboard 9119 HTTP 代理
+  hermesDashboardApi: (method, path, body, headers) => invoke('hermes_dashboard_api_proxy', {
+    method, path,
+    body: body == null ? null : (typeof body === 'string' ? body : JSON.stringify(body)),
+    headers: headers || null,
+  }),
+  // Batch 2 §G: 多 Gateway 看板
+  hermesMultiGatewayList: () => invoke('hermes_multi_gateway_list'),
+  hermesMultiGatewayAdd: (name, profile) => invoke('hermes_multi_gateway_add', { name, profile }),
+  hermesMultiGatewayRemove: (name) => invoke('hermes_multi_gateway_remove', { name }),
+  hermesMultiGatewayStart: (name) => invoke('hermes_multi_gateway_start', { name }),
+  hermesMultiGatewayStop: (name) => invoke('hermes_multi_gateway_stop', { name }),
+  // Batch 3 §L: 文件管理器（限定在 hermes_home 子树内）
+  hermesFsList: (path = '') => invoke('hermes_fs_list', { path }),
+  hermesFsRead: (path) => invoke('hermes_fs_read', { path }),
+  hermesFsWrite: (path, content) => invoke('hermes_fs_write', { path, content }),
   hermesReadConfig: () => invoke('hermes_read_config'),
-  hermesFetchModels: (baseUrl, apiKey, apiType) => invoke('hermes_fetch_models', { baseUrl, apiKey, apiType: apiType || null }),
-  hermesUpdateModel: (model) => invoke('hermes_update_model', { model }),
+  hermesReadConfigFull: () => invoke('hermes_read_config_full'),
+  hermesChannelConfigRead: () => invoke('hermes_channel_config_read'),
+  hermesChannelConfigSave: (platform, form) => invoke('hermes_channel_config_save', { platform, form }),
+  hermesSessionRuntimeConfigRead: () => invoke('hermes_session_runtime_config_read'),
+  hermesSessionRuntimeConfigSave: (form) => invoke('hermes_session_runtime_config_save', { form }),
+  hermesCompressionConfigRead: () => invoke('hermes_compression_config_read'),
+  hermesCompressionConfigSave: (form) => invoke('hermes_compression_config_save', { form }),
+  hermesPromptCachingConfigRead: () => invoke('hermes_prompt_caching_config_read'),
+  hermesPromptCachingConfigSave: (form) => invoke('hermes_prompt_caching_config_save', { form }),
+  hermesOpenrouterCacheConfigRead: () => invoke('hermes_openrouter_cache_config_read'),
+  hermesOpenrouterCacheConfigSave: (form) => invoke('hermes_openrouter_cache_config_save', { form }),
+  hermesProviderRoutingConfigRead: () => invoke('hermes_provider_routing_config_read'),
+  hermesProviderRoutingConfigSave: (form) => invoke('hermes_provider_routing_config_save', { form }),
+  hermesAuxiliaryConfigRead: () => invoke('hermes_auxiliary_config_read'),
+  hermesAuxiliaryConfigSave: (form) => invoke('hermes_auxiliary_config_save', { form }),
+  hermesToolLoopGuardrailsConfigRead: () => invoke('hermes_tool_loop_guardrails_config_read'),
+  hermesToolLoopGuardrailsConfigSave: (form) => invoke('hermes_tool_loop_guardrails_config_save', { form }),
+  hermesMemoryConfigRead: () => invoke('hermes_memory_config_read'),
+  hermesMemoryConfigSave: (form) => invoke('hermes_memory_config_save', { form }),
+  hermesSkillsConfigRead: () => invoke('hermes_skills_config_read'),
+  hermesSkillsConfigSave: (form) => invoke('hermes_skills_config_save', { form }),
+  hermesCuratorConfigRead: () => invoke('hermes_curator_config_read'),
+  hermesCuratorConfigSave: (form) => invoke('hermes_curator_config_save', { form }),
+  hermesQuickCommandsConfigRead: () => invoke('hermes_quick_commands_config_read'),
+  hermesQuickCommandsConfigSave: (form) => invoke('hermes_quick_commands_config_save', { form }),
+  hermesModelConfigRead: () => invoke('hermes_model_config_read'),
+  hermesModelConfigSave: (form) => invoke('hermes_model_config_save', { form }),
+  hermesModelAliasesConfigRead: () => invoke('hermes_model_aliases_config_read'),
+  hermesModelAliasesConfigSave: (form) => invoke('hermes_model_aliases_config_save', { form }),
+  hermesHooksConfigRead: () => invoke('hermes_hooks_config_read'),
+  hermesHooksConfigSave: (form) => invoke('hermes_hooks_config_save', { form }),
+  hermesProviderOverridesConfigRead: () => invoke('hermes_provider_overrides_config_read'),
+  hermesProviderOverridesConfigSave: (form) => invoke('hermes_provider_overrides_config_save', { form }),
+  hermesMcpServersConfigRead: () => invoke('hermes_mcp_servers_config_read'),
+  hermesMcpServersConfigSave: (form) => invoke('hermes_mcp_servers_config_save', { form }),
+  hermesAgentToolsetsConfigRead: () => invoke('hermes_agent_toolsets_config_read'),
+  hermesAgentToolsetsConfigSave: (form) => invoke('hermes_agent_toolsets_config_save', { form }),
+  hermesPlatformToolsetsConfigRead: () => invoke('hermes_platform_toolsets_config_read'),
+  hermesPlatformToolsetsConfigSave: (form) => invoke('hermes_platform_toolsets_config_save', { form }),
+  hermesAgentRuntimeConfigRead: () => invoke('hermes_agent_runtime_config_read'),
+  hermesAgentRuntimeConfigSave: (form) => invoke('hermes_agent_runtime_config_save', { form }),
+  hermesUnauthorizedDmConfigRead: () => invoke('hermes_unauthorized_dm_config_read'),
+  hermesUnauthorizedDmConfigSave: (form) => invoke('hermes_unauthorized_dm_config_save', { form }),
+  hermesSecurityConfigRead: () => invoke('hermes_security_config_read'),
+  hermesSecurityConfigSave: (form) => invoke('hermes_security_config_save', { form }),
+  hermesDisplayConfigRead: () => invoke('hermes_display_config_read'),
+  hermesDisplayConfigSave: (form) => invoke('hermes_display_config_save', { form }),
+  hermesKanbanConfigRead: () => invoke('hermes_kanban_config_read'),
+  hermesKanbanConfigSave: (form) => invoke('hermes_kanban_config_save', { form }),
+  hermesHumanDelayConfigRead: () => invoke('hermes_human_delay_config_read'),
+  hermesHumanDelayConfigSave: (form) => invoke('hermes_human_delay_config_save', { form }),
+  hermesStreamingConfigRead: () => invoke('hermes_streaming_config_read'),
+  hermesStreamingConfigSave: (form) => invoke('hermes_streaming_config_save', { form }),
+  hermesExecutionLimitsConfigRead: () => invoke('hermes_execution_limits_config_read'),
+  hermesExecutionLimitsConfigSave: (form) => invoke('hermes_execution_limits_config_save', { form }),
+  hermesIoSafetyConfigRead: () => invoke('hermes_io_safety_config_read'),
+  hermesIoSafetyConfigSave: (form) => invoke('hermes_io_safety_config_save', { form }),
+  hermesCheckpointsConfigRead: () => invoke('hermes_checkpoints_config_read'),
+  hermesCheckpointsConfigSave: (form) => invoke('hermes_checkpoints_config_save', { form }),
+  hermesCronConfigRead: () => invoke('hermes_cron_config_read'),
+  hermesCronConfigSave: (form) => invoke('hermes_cron_config_save', { form }),
+  hermesSessionsMaintenanceConfigRead: () => invoke('hermes_sessions_maintenance_config_read'),
+  hermesSessionsMaintenanceConfigSave: (form) => invoke('hermes_sessions_maintenance_config_save', { form }),
+  hermesUpdatesConfigRead: () => invoke('hermes_updates_config_read'),
+  hermesUpdatesConfigSave: (form) => invoke('hermes_updates_config_save', { form }),
+  hermesLoggingConfigRead: () => invoke('hermes_logging_config_read'),
+  hermesLoggingConfigSave: (form) => invoke('hermes_logging_config_save', { form }),
+  hermesApprovalsConfigRead: () => invoke('hermes_approvals_config_read'),
+  hermesApprovalsConfigSave: (form) => invoke('hermes_approvals_config_save', { form }),
+  hermesPrivacyConfigRead: () => invoke('hermes_privacy_config_read'),
+  hermesPrivacyConfigSave: (form) => invoke('hermes_privacy_config_save', { form }),
+  hermesBrowserConfigRead: () => invoke('hermes_browser_config_read'),
+  hermesBrowserConfigSave: (form) => invoke('hermes_browser_config_save', { form }),
+  hermesWebConfigRead: () => invoke('hermes_web_config_read'),
+  hermesWebConfigSave: (form) => invoke('hermes_web_config_save', { form }),
+  hermesLspConfigRead: () => invoke('hermes_lsp_config_read'),
+  hermesLspConfigSave: (form) => invoke('hermes_lsp_config_save', { form }),
+  hermesModelCatalogConfigRead: () => invoke('hermes_model_catalog_config_read'),
+  hermesModelCatalogConfigSave: (form) => invoke('hermes_model_catalog_config_save', { form }),
+  hermesXSearchConfigRead: () => invoke('hermes_x_search_config_read'),
+  hermesXSearchConfigSave: (form) => invoke('hermes_x_search_config_save', { form }),
+  hermesContextConfigRead: () => invoke('hermes_context_config_read'),
+  hermesContextConfigSave: (form) => invoke('hermes_context_config_save', { form }),
+  hermesSttConfigRead: () => invoke('hermes_stt_config_read'),
+  hermesSttConfigSave: (form) => invoke('hermes_stt_config_save', { form }),
+  hermesTtsVoiceConfigRead: () => invoke('hermes_tts_voice_config_read'),
+  hermesTtsVoiceConfigSave: (form) => invoke('hermes_tts_voice_config_save', { form }),
+  hermesTerminalConfigRead: () => invoke('hermes_terminal_config_read'),
+  hermesTerminalConfigSave: (form) => invoke('hermes_terminal_config_save', { form }),
+  hermesLazyDepsFeatures: () => cachedInvoke('hermes_lazy_deps_features', {}, 600000),
+  hermesLazyDepsStatus: (features) => invoke('hermes_lazy_deps_status', { features }),
+  hermesLazyDepsEnsure: (feature) => invoke('hermes_lazy_deps_ensure', { feature }),
+  hermesFetchModels: (baseUrl, apiKey, apiType, provider) => invoke('hermes_fetch_models', { baseUrl, apiKey, apiType: apiType || null, provider: provider || null }),
+  hermesUpdateModel: (model, provider) => invoke('hermes_update_model', { model, provider: provider || null }),
+  hermesListProviders: () => cachedInvoke('hermes_list_providers', {}, 600000),
+  hermesEnvReadUnmanaged: () => invoke('hermes_env_read_unmanaged'),
+  hermesEnvSet: (key, value) => invoke('hermes_env_set', { key, value }),
+  hermesSyncProvider: ({ provider, apiKey, baseUrl = '', model = '', setDefault = false }) => invoke('hermes_sync_provider', {
+    provider,
+    apiKey,
+    baseUrl: baseUrl || null,
+    model: model || null,
+    setDefault,
+  }),
+  hermesEnvDelete: (key) => invoke('hermes_env_delete', { key }),
+  hermesEnvReveal: (key) => invoke('hermes_env_reveal', { key }),
+  hermesConfigRawRead: () => invoke('hermes_config_raw_read'),
+  hermesConfigRawWrite: (yamlText) => invoke('hermes_config_raw_write', { yamlText }),
   hermesDetectEnvironments: () => invoke('hermes_detect_environments'),
   hermesSetGatewayUrl: (url) => invoke('hermes_set_gateway_url', { url: url || null }),
   updateHermes: () => invoke('update_hermes'),
   uninstallHermes: (cleanConfig = false) => invoke('uninstall_hermes', { cleanConfig }),
 
   // Hermes Sessions / Logs / Skills / Memory
-  hermesSessionsList: (source, limit) => invoke('hermes_sessions_list', { source: source || null, limit: limit || null }),
-  hermesSessionDetail: (sessionId) => invoke('hermes_session_detail', { sessionId }),
-  hermesSessionDelete: (sessionId) => invoke('hermes_session_delete', { sessionId }),
-  hermesSessionRename: (sessionId, title) => invoke('hermes_session_rename', { sessionId, title }),
+  hermesSessionsList: (source, limit, profile) => invoke('hermes_sessions_list', { source: source || null, limit: limit || null, profile: profile || null }),
+  hermesSessionsSummaryList: (source, limit, profile) => invoke('hermes_sessions_summary_list', { source: source || null, limit: limit || null, profile: profile || null }),
+  hermesUsageAnalytics: (days, profile) => invoke('hermes_usage_analytics', { days: days || 30, profile: profile || null }),
+  hermesSessionDetail: (sessionId, profile) => invoke('hermes_session_detail', { sessionId, profile: profile || null }),
+  hermesSessionDelete: (sessionId, profile) => invoke('hermes_session_delete', { sessionId, profile: profile || null }),
+  hermesSessionRename: (sessionId, title, profile) => invoke('hermes_session_rename', { sessionId, title, profile: profile || null }),
+  hermesProfilesList: () => invoke('hermes_profiles_list'),
+  hermesProfileUse: (name) => invoke('hermes_profile_use', { name }),
   hermesLogsList: () => invoke('hermes_logs_list'),
   hermesLogsRead: (name, lines, level) => invoke('hermes_logs_read', { name, lines: lines || 200, level: level || null }),
+  hermesLogsDownload: (name, saveToDisk = isTauriRuntime()) => invoke('hermes_logs_download', { name, saveToDisk }),
+  hermesDashboardThemes: () => invoke('hermes_dashboard_themes'),
+  hermesDashboardThemeSet: (name) => invoke('hermes_dashboard_theme_set', { name }),
+  hermesDashboardPlugins: () => invoke('hermes_dashboard_plugins'),
+  hermesDashboardPluginsRescan: () => invoke('hermes_dashboard_plugins_rescan'),
+  hermesDashboardProbe: () => invoke('hermes_dashboard_probe'),
+  hermesDashboardStart: () => invoke('hermes_dashboard_start'),
+  hermesDashboardStop: () => invoke('hermes_dashboard_stop'),
+  hermesToolsetsList: () => invoke('hermes_toolsets_list'),
+  hermesCronJobsList: () => invoke('hermes_cron_jobs_list'),
   hermesSkillsList: () => invoke('hermes_skills_list'),
   hermesSkillDetail: (filePath) => invoke('hermes_skill_detail', { filePath }),
+  hermesSkillToggle: (name, enabled) => invoke('hermes_skill_toggle', { name, enabled }),
+  hermesSkillFiles: (category, skill) => invoke('hermes_skill_files', { category, skill }),
+  hermesSkillWrite: (filePath, content) => invoke('hermes_skill_write', { filePath, content }),
   hermesMemoryRead: (type) => invoke('hermes_memory_read', { type: type || 'memory' }),
   hermesMemoryWrite: (type, content) => invoke('hermes_memory_write', { type: type || 'memory', content }),
+  hermesMemoryReadAll: () => invoke('hermes_memory_read_all'),
 }

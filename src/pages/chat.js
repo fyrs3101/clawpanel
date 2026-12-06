@@ -11,6 +11,14 @@ import { toast } from '../components/toast.js'
 import { showModal, showConfirm } from '../components/modal.js'
 import { icon as svgIcon } from '../lib/icons.js'
 import { t } from '../lib/i18n.js'
+import { ChatQuestions } from '../lib/chat-questions.js'
+import { createQuestionPanel } from '../components/chat-question-card.js'
+import '../style/chat-questions.css'
+import '../style/official-engine-chat.css'
+import { gatewayOfficialStatus, gatewayOfficialChatAccess, gatewayOfficialIdentity, sameGatewayOfficialIdentity, isGatewayOfficialAgent, isGatewayOfficialModel, GATEWAY_OFFICIAL_PROVIDER } from '../lib/openclaw-official-provider.js'
+import { initPlatformAccount, onPlatformAccountChange } from '../lib/platform-account.js'
+
+let _gatewayOfficialContext = null, _gatewayOfficialRequested = false, _gatewayOfficialInvalid = false, _gatewayOfficialOff = null
 
 const RENDER_THROTTLE = 30
 const STORAGE_SESSION_KEY = 'clawpanel-last-session'
@@ -18,6 +26,8 @@ const STORAGE_MODEL_KEY = 'clawpanel-chat-selected-model'
 const STORAGE_SIDEBAR_KEY = 'clawpanel-chat-sidebar-open'
 const STORAGE_SESSION_NAMES_KEY = 'clawpanel-chat-session-names'
 const STORAGE_WORKSPACE_PANEL_KEY = 'clawpanel-chat-workspace-open'
+const OFFICIAL_TOOL_LIMIT_TEXT = 'Too many tools are enabled. Reduce tools in your dedicated Agent settings, then try again.'
+const OFFICIAL_ERROR_CODES = new Set(['official_tool_limit_exceeded', 'official_unsupported_content', 'official_request_recovery_required'])
 
 const COMMANDS = [
   { title: 'chat.cmdSession', commands: [
@@ -63,6 +73,7 @@ let _sessionListEl = null, _cmdPanelEl = null, _attachPreviewEl = null, _fileInp
 let _modelSelectEl = null
 let _currentAiBubble = null, _currentAiText = '', _currentAiImages = [], _currentAiVideos = [], _currentAiAudios = [], _currentAiFiles = [], _currentAiTools = [], _currentRunId = null
 let _isStreaming = false, _isSending = false, _messageQueue = [], _streamStartTime = 0
+let _isAwaitingResponse = false
 let _lastRenderTime = 0, _renderPending = false, _lastHistoryHash = ''
 let _autoScrollEnabled = true, _lastScrollTop = 0, _touchStartY = 0
 let _isLoadingHistory = false
@@ -78,10 +89,12 @@ let _responseWatchdog = null, _postFinalCheck = null
 let _ultimateTimer = null, _sendTimestamp = 0
 let _attachments = []
 let _hasEverConnected = false
+let _questions = null, _questionPanel = null, _waitingQuestionSession = null
+let _streamTimerRevision = 0
 let _availableModels = []
 let _primaryModel = ''
 let _selectedModel = ''
-let _isApplyingModel = false
+let _pendingModelChange = null
 
 // ── 托管 Agent ──
 const HOSTED_STATUS = { IDLE: 'idle', RUNNING: 'running', WAITING: 'waiting_reply', PAUSED: 'paused', ERROR: 'error' }
@@ -123,6 +136,15 @@ export async function render() {
   page.className = 'page chat-page'
   _pageActive = true
   _page = page
+  const officialParams = new URLSearchParams(location.hash.split('?')[1] || '')
+  _gatewayOfficialRequested = officialParams.get('official') === '1' || officialParams.has('accountOfficial')
+  // 旧版独立官方会话入口已停用：官方模型改为普通 provider 接入，回到普通对话。
+  if (_gatewayOfficialRequested) {
+    history.replaceState(null, '', '#/chat')
+    _gatewayOfficialRequested = false
+  }
+  _gatewayOfficialContext = null
+  _gatewayOfficialInvalid = _gatewayOfficialRequested
 
   page.innerHTML = `
     <div class="chat-sidebar" id="chat-sidebar">
@@ -221,15 +243,16 @@ export async function render() {
       <button class="chat-scroll-btn" id="chat-scroll-btn" style="display:none">↓</button>
       <div class="chat-cmd-panel" id="chat-cmd-panel" style="display:none"></div>
       <div class="chat-attachments-preview" id="chat-attachments-preview" style="display:none"></div>
+      <div class="chat-question-panel" id="chat-question-panel" hidden></div>
       <div class="chat-input-area">
-        <input type="file" id="chat-file-input" accept="image/*" multiple style="display:none">
-        <button class="chat-attach-btn" id="chat-attach-btn" title="${t('chat.uploadImage')}">
+        <input type="file" id="chat-file-input" accept="image/*" multiple style="display:none" ${_gatewayOfficialRequested ? 'disabled' : ''}>
+        <button class="chat-attach-btn" id="chat-attach-btn" title="${t(_gatewayOfficialRequested ? 'platform.textOnly' : 'chat.uploadImage')}" ${_gatewayOfficialRequested ? 'disabled' : ''}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg>
         </button>
         <div class="chat-input-wrapper">
           <textarea id="chat-input" rows="1" placeholder="${t('chat.inputPlaceholder')}"></textarea>
         </div>
-        <button class="chat-send-btn" id="chat-send-btn" disabled>
+        <button class="chat-send-btn" id="chat-send-btn" type="button" disabled>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
         </button>
         <button class="chat-hosted-btn btn btn-sm btn-ghost" id="chat-hosted-btn" title="${t('chat.hostedAgent')}">
@@ -294,6 +317,8 @@ export async function render() {
   `
 
   _messagesEl = page.querySelector('#chat-messages')
+  _questions = new ChatQuestions(wsClient, onQuestionsChanged)
+  _questionPanel = createQuestionPanel(page.querySelector('#chat-question-panel'), _questions)
   _textarea = page.querySelector('#chat-input')
   _sendBtn = page.querySelector('#chat-send-btn')
   _statusDot = page.querySelector('#chat-status-dot')
@@ -333,18 +358,74 @@ export async function render() {
 
   bindEvents(page)
   bindConnectOverlay(page)
-  const workspaceOpen = getWorkspacePanelOpen()
+  const workspaceOpen = !_gatewayOfficialRequested && getWorkspacePanelOpen()
   applyWorkspacePanelVisibility(workspaceOpen)
-  if (!workspaceOpen) syncWorkspaceContext(false)
+  if (!workspaceOpen && !_gatewayOfficialRequested) syncWorkspaceContext(false)
 
   // 首次使用引导提示
   showPageGuide(_messagesEl)
 
-  loadHostedDefaults().then(() => { loadHostedSessionConfig(); renderHostedPanel(); updateHostedBadge() })
-  loadModelOptions()
-  // 非阻塞：先返回 DOM，后台连接 Gateway
-  connectGateway()
+  if (_gatewayOfficialRequested) {
+    const banner = document.createElement('div')
+    banner.className = 'form-hint'; banner.dataset.gatewayOfficialChat = ''
+    banner.innerHTML = `${escapeAttr(t('platform.gatewayOfficial.chatHint'))} <a href="#/chat">${escapeAttr(t('platform.gatewayOfficial.returnByok'))}</a> · <a href="#/models">${escapeAttr(t('platform.gatewayOfficial.title'))}</a>`
+    page.querySelector('.chat-main').prepend(banner)
+    page.querySelector('#btn-new-session').disabled = true
+    if (_workspaceBtn) _workspaceBtn.disabled = true
+    if (_hostedBtn) _hostedBtn.disabled = true
+    _textarea.disabled = true
+    renderAttachments()
+    prepareGatewayOfficialChat(page)
+  } else {
+    loadHostedDefaults().then(() => { loadHostedSessionConfig(); renderHostedPanel(); updateHostedBadge() })
+    loadModelOptions()
+    // 非阻塞：先返回 DOM，后台连接 Gateway。
+    connectGateway()
+  }
   return page
+}
+
+function officialGatewayContextCurrent() {
+  return !_gatewayOfficialInvalid && !!_gatewayOfficialContext && sameGatewayOfficialIdentity(_gatewayOfficialContext.expected)
+}
+
+function officialGatewayChatValid() {
+  return officialGatewayContextCurrent() && _gatewayOfficialContext.ready === true
+}
+
+async function prepareGatewayOfficialChat(page) {
+  const params = new URLSearchParams(location.hash.split('?')[1] || '')
+  try {
+    await initPlatformAccount()
+    const expected = gatewayOfficialIdentity(), status = await gatewayOfficialStatus()
+    if (_page !== page || !_pageActive) return
+    const access = gatewayOfficialChatAccess(status)
+    if (!expected || !sameGatewayOfficialIdentity(expected) || !access || status.agentId !== params.get('agent') || !/^official-[A-Za-z0-9_-]{16,128}$/.test(params.get('session') || '')) throw Error('official_chat_not_ready')
+    _gatewayOfficialContext = { expected, ready: access.ready, agentId: status.agentId, model: GATEWAY_OFFICIAL_PROVIDER + '/' + status.modelId }
+    _sessionKey = `agent:${status.agentId}:${params.get('session')}`
+    _gatewayOfficialInvalid = false
+    _textarea.disabled = !access.ready
+    if (!access.ready) page.querySelector('[data-gateway-official-chat]').firstChild.textContent = t('platform.gatewayOfficial.enabled') + ' '
+    loadModelOptions(); updateSendState(); connectGateway()
+    _gatewayOfficialOff = onPlatformAccountChange(() => {
+      if (sameGatewayOfficialIdentity(expected) || _page !== page) return
+      _gatewayOfficialInvalid = true; _sessionKey = null
+      resetStreamState(); clearMessages(); _textarea.disabled = true
+      page.querySelector('[data-gateway-official-chat]').firstChild.textContent = t('platform.gatewayOfficial.identityChanged') + ' '
+      updateSendState()
+    })
+  } catch {
+    if (_page !== page) return
+    _gatewayOfficialInvalid = true; _textarea.disabled = true
+    page.querySelector('[data-gateway-official-chat]').firstChild.textContent = t('platform.gatewayOfficial.newSessionRequired') + ' '
+    updateSendState()
+  }
+}
+
+function initialGatewaySession(fallback) {
+  if (_gatewayOfficialRequested) return officialGatewayChatValid() ? _sessionKey : null
+  const saved = localStorage.getItem(STORAGE_SESSION_KEY)
+  return saved && !isGatewayOfficialAgent(parseSessionAgent(saved)) ? saved : fallback
 }
 
 const GUIDE_KEY = 'clawpanel-guide-chat-dismissed'
@@ -379,10 +460,10 @@ function showPageGuide(container) {
 function bindEvents(page) {
   if (_modelSelectEl) {
     _modelSelectEl.addEventListener('change', () => {
-      _selectedModel = _modelSelectEl.value
-      if (_selectedModel) localStorage.setItem(STORAGE_MODEL_KEY, _selectedModel)
-      else localStorage.removeItem(STORAGE_MODEL_KEY)
-      applySelectedModel()
+      if (_gatewayOfficialRequested || isGatewayOfficialModel(_modelSelectEl.value)) {
+        renderModelSelect(); toast(t('platform.gatewayOfficial.newSessionRequired'), 'info'); return
+      }
+      void applySelectedModel(_modelSelectEl.value)
     })
   }
 
@@ -394,6 +475,10 @@ function bindEvents(page) {
     if (_textarea.value === '/') showCmdPanel()
     else if (!_textarea.value.startsWith('/')) hideCmdPanel()
   })
+  _textarea.addEventListener('compositionend', updateSendState)
+  _textarea.addEventListener('change', updateSendState)
+  _textarea.addEventListener('keyup', updateSendState)
+  requestAnimationFrame(updateSendState)
 
   _textarea.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendMessage() }
@@ -401,7 +486,7 @@ function bindEvents(page) {
   })
 
   _sendBtn.addEventListener('click', () => {
-    if (_isStreaming) stopGeneration()
+    if (_isStreaming || _isAwaitingResponse) stopGeneration()
     else sendMessage()
   })
 
@@ -516,6 +601,8 @@ function bindEvents(page) {
   _fileInputEl.addEventListener('change', handleFileSelect)
   // 粘贴图片（Ctrl+V）
   _textarea.addEventListener('paste', handlePaste)
+  page.addEventListener('dragover', blockOfficialFileDrop)
+  page.addEventListener('drop', blockOfficialFileDrop)
 
   _messagesEl.addEventListener('scroll', () => {
     const { scrollTop, scrollHeight, clientHeight } = _messagesEl
@@ -559,6 +646,11 @@ function bindEvents(page) {
 }
 
 async function loadModelOptions(showToast = false) {
+  if (_gatewayOfficialRequested) {
+    _availableModels = _gatewayOfficialContext ? [_gatewayOfficialContext.model] : []
+    _selectedModel = _gatewayOfficialContext?.model || ''
+    renderModelSelect(); return
+  }
   if (!_modelSelectEl) return
   // 显示加载状态
   _modelSelectEl.innerHTML = `<option value="">${t('chat.loadingModels')}</option>`
@@ -577,6 +669,7 @@ async function loadModelOptions(showToast = false) {
       models.push(_primaryModel)
     }
     for (const [providerKey, provider] of Object.entries(providers)) {
+      if (providerKey === GATEWAY_OFFICIAL_PROVIDER) continue
       for (const item of (provider?.models || [])) {
         const modelId = typeof item === 'string' ? item : item?.id
         if (!modelId) continue
@@ -608,7 +701,7 @@ function renderModelSelect(errorText = '') {
     _modelSelectEl.title = errorText || ''
     return
   }
-  _modelSelectEl.disabled = _isApplyingModel
+  _modelSelectEl.disabled = !!_pendingModelChange || _gatewayOfficialRequested
   _modelSelectEl.innerHTML = _availableModels.map(full => {
     const suffix = full === _primaryModel ? ` ${t('chat.defaultSuffix')}` : ''
     return `<option value="${escapeAttr(full)}" ${full === _selectedModel ? 'selected' : ''}>${full}${suffix}</option>`
@@ -1020,25 +1113,37 @@ async function saveWorkspaceCurrentFile() {
   }
 }
 
-async function applySelectedModel() {
-  if (!_selectedModel) {
+async function applySelectedModel(model) {
+  if (_pendingModelChange || _gatewayOfficialRequested || isGatewayOfficialModel(model)) return
+  if (!model) {
+    renderModelSelect()
     toast(t('chat.loadingModels'), 'warning')
     return
   }
   if (!wsClient.gatewayReady || !_sessionKey) {
+    renderModelSelect()
     toast(t('chat.gatewayNotReadySend'), 'warning')
     return
   }
-  _isApplyingModel = true
-  renderModelSelect()
+  // sessions.patch 在会话覆盖已保存后才确认。普通消息等待确认，避免发送到上一个模型。
+  const change = { session: _sessionKey }
+  _pendingModelChange = change
+  _modelSelectEl.disabled = true
+  updateSendState()
   try {
-    await wsClient.chatSend(_sessionKey, `/model ${_selectedModel}`)
-    toast(`${_selectedModel}`, 'success')
+    await wsClient.sessionsSetModel(change.session, model)
+    if (_pendingModelChange !== change || _sessionKey !== change.session) return
+    _selectedModel = model
+    localStorage.setItem(STORAGE_MODEL_KEY, model)
+    toast(model, 'success')
   } catch (e) {
-    toast(`${t('chat.sendFailed')}${e.message || e}`, 'error')
+    if (_pendingModelChange === change) toast(`${t('chat.sendFailed')}${e.message || e}`, 'error')
   } finally {
-    _isApplyingModel = false
-    renderModelSelect()
+    if (_pendingModelChange === change) {
+      _pendingModelChange = null
+      renderModelSelect()
+      updateSendState()
+    }
   }
 }
 
@@ -1056,7 +1161,9 @@ function bindConnectOverlay(page) {
       try {
         if (desc) desc.textContent = t('chat.writingConfig')
         await api.autoPairDevice()
-        await api.reloadGateway()
+        if (isTauriRuntime()) {
+          await api.reloadGateway()
+        }
         if (desc) desc.textContent = t('chat.fixDoneReconnecting')
         // 断开旧连接，重新发起
         wsClient.disconnect()
@@ -1077,9 +1184,20 @@ function bindConnectOverlay(page) {
 
 // ── 文件上传 ──
 
+function blockOfficialFileDrop(e) {
+  if (!_gatewayOfficialRequested || !Array.from(e.dataTransfer?.types || []).includes('Files')) return
+  e.preventDefault()
+  if (e.type === 'drop') toast(t('platform.textOnly'), 'warning')
+}
+
 async function handleFileSelect(e) {
   const files = Array.from(e.target.files || [])
   if (!files.length) return
+  if (_gatewayOfficialRequested) {
+    e.target.value = ''
+    toast(t('platform.textOnly'), 'warning')
+    return
+  }
 
   for (const file of files) {
     if (!file.type.startsWith('image/')) {
@@ -1093,6 +1211,7 @@ async function handleFileSelect(e) {
 
     try {
       const base64 = await fileToBase64(file)
+      if (_gatewayOfficialRequested) { toast(t('platform.textOnly'), 'warning'); return }
       _attachments.push({
         type: 'image',
         mimeType: file.type,
@@ -1112,12 +1231,14 @@ async function handlePaste(e) {
   const imageItems = items.filter(item => item.type.startsWith('image/'))
   if (!imageItems.length) return
   e.preventDefault()
+  if (_gatewayOfficialRequested) { toast(t('platform.textOnly'), 'warning'); return }
   for (const item of imageItems) {
     const file = item.getAsFile()
     if (!file) continue
     if (file.size > 5 * 1024 * 1024) { toast(t('chat.imageSizeLimit'), 'warning'); continue }
     try {
       const base64 = await fileToBase64(file)
+      if (_gatewayOfficialRequested) { toast(t('platform.textOnly'), 'warning'); return }
       _attachments.push({ type: 'image', mimeType: file.type || 'image/png', fileName: `paste-${Date.now()}.png`, content: base64 })
       renderAttachments()
     } catch (_) { toast(t('chat.readFileFailed'), 'error') }
@@ -1166,6 +1287,8 @@ function renderAttachments() {
 
 async function connectGateway() {
   try {
+    if (_gatewayOfficialRequested && !officialGatewayContextCurrent()) return
+    if (!_gatewayOfficialRequested) await gatewayOfficialStatus().catch(() => null)
     // 清理旧的订阅，避免重复监听
     if (_unsubStatus) { _unsubStatus(); _unsubStatus = null }
     if (_unsubReady) { _unsubReady(); _unsubReady = null }
@@ -1174,6 +1297,7 @@ async function connectGateway() {
     // 订阅状态变化（订阅式，返回 unsub）
     _unsubStatus = wsClient.onStatusChange((status, errorMsg) => {
       if (!_pageActive) return
+      if (status !== 'ready' && status !== 'connected') _questions?.setConnected(false)
       updateStatusDot(status)
       const bar = document.getElementById('chat-disconnect-bar')
       const overlay = document.getElementById('chat-connect-overlay')
@@ -1218,8 +1342,7 @@ async function connectGateway() {
       showTyping(false)  // Gateway 就绪后关闭加载动画
       // 重连后恢复：保留当前 sessionKey，不重复加载历史
       if (!_sessionKey) {
-        const saved = localStorage.getItem(STORAGE_SESSION_KEY)
-        _sessionKey = saved || sessionKey
+        _sessionKey = initialGatewaySession(sessionKey)
         updateSessionTitle()
         loadHistory()
       } else {
@@ -1227,6 +1350,7 @@ async function connectGateway() {
       }
       // 始终刷新会话列表（无论是否有 sessionKey）
       refreshSessionList()
+      void _questions?.setConnected(true)
     })
 
     _unsubEvent = wsClient.onEvent((msg) => {
@@ -1236,13 +1360,13 @@ async function connectGateway() {
 
     // 如果已连接且 Gateway 就绪，直接复用
     if (wsClient.connected && wsClient.gatewayReady) {
-      const saved = localStorage.getItem(STORAGE_SESSION_KEY)
-      _sessionKey = saved || wsClient.sessionKey
+      _sessionKey = initialGatewaySession(wsClient.sessionKey)
       updateStatusDot('ready')
       showTyping(false)  // 确保关闭加载动画
       updateSessionTitle()
       loadHistory()
       refreshSessionList()
+      void _questions?.setConnected(true)
       return
     }
 
@@ -1254,7 +1378,17 @@ async function connectGateway() {
     const gw = config?.gateway || {}
     const host = isTauriRuntime() ? `127.0.0.1:${gw.port || 18789}` : location.host
     const token = gw.auth?.token || gw.authToken || ''
-    wsClient.connect(host, token)
+    const password = typeof gw.auth?.password === 'string' ? gw.auth.password : ''
+
+    // 聊天页可能比 main.js 的全局自动连接更早发起 WS。
+    // 新机器首次启动时，如果这里直接连接，Gateway 会在配对字段生效前拒绝 operator 角色。
+    try {
+      await api.autoPairDevice()
+    } catch (pairErr) {
+      console.warn('[chat] autoPairDevice 失败（非致命）:', pairErr)
+    }
+
+    wsClient.connect(host, token, { password })
   } catch (e) {
     toast(`${t('common.loadFailed')}: ${e.message}`, 'error')
   }
@@ -1274,6 +1408,10 @@ async function refreshSessionList() {
 }
 
 function renderSessionList(sessions) {
+  sessions = sessions.filter(session => {
+    const key = session.sessionKey || session.key || ''
+    return _gatewayOfficialRequested ? key === _sessionKey : !isGatewayOfficialAgent(parseSessionAgent(key))
+  })
   if (!_sessionListEl) return
   if (!sessions.length) {
     _sessionListEl.innerHTML = `<div class="chat-session-empty">${t('chat.noSessions')}</div>`
@@ -1352,6 +1490,9 @@ function parseSessionLabel(key) {
 }
 
 async function switchSession(newKey, options = {}) {
+  if (_gatewayOfficialRequested || isGatewayOfficialAgent(parseSessionAgent(newKey))) {
+    toast(t('platform.gatewayOfficial.newSessionRequired'), 'info'); return false
+  }
   const { forceWorkspace = false } = options
   if (newKey === _sessionKey) return false
   const nextAgentId = parseSessionAgent(newKey) || 'main'
@@ -1360,10 +1501,17 @@ async function switchSession(newKey, options = {}) {
     if (!yes) return false
     discardWorkspaceChanges()
   }
+  _pendingModelChange = null
   _sessionKey = newKey
+  renderModelSelect()
+  updateSendState()
+  _waitingQuestionSession = null
+  _cancelResponseWatchdog()
   localStorage.setItem(STORAGE_SESSION_KEY, newKey)
   _lastHistoryHash = ''
   resetStreamState()
+  onQuestionsChanged()
+  void _questions?.refresh()
   updateSessionTitle()
   clearMessages()
   loadHistory()
@@ -1372,6 +1520,7 @@ async function switchSession(newKey, options = {}) {
 }
 
 async function showNewSessionDialog() {
+  if (_gatewayOfficialRequested) { toast(t('platform.gatewayOfficial.newSessionRequired'), 'info'); return }
   const defaultAgent = wsClient.snapshot?.sessionDefaults?.defaultAgentId || 'main'
 
   // 先用默认选项立即显示弹窗
@@ -1427,7 +1576,16 @@ async function deleteSession(key) {
   const mainKey = wsClient.snapshot?.sessionDefaults?.mainSessionKey || 'agent:main:main'
   if (key === mainKey) { toast(t('chat.cannotDeleteMain'), 'warning'); return }
   const label = parseSessionLabel(key)
-  const yes = await showConfirm(t('chat.confirmDeleteSession', { label }))
+  const yes = await showConfirm({
+    title: t('chat.deleteSessionTitle', { label }),
+    message: t('chat.confirmDeleteSession', { label }),
+    impact: [
+      t('chat.deleteSessionImpactHistory'),
+      t('chat.deleteSessionImpactCannotUndo'),
+    ],
+    confirmText: t('chat.deleteSessionBtn'),
+    cancelText: t('chat.deleteSessionCancel'),
+  })
   if (!yes) return
   try {
     await wsClient.sessionsDelete(key)
@@ -1532,7 +1690,16 @@ async function showCompactionHistory(key) {
 async function resetCurrentSession() {
   if (!_sessionKey) return
   const label = getDisplayLabel(_sessionKey)
-  const yes = await showConfirm(t('chat.confirmResetSession', { label }))
+  const yes = await showConfirm({
+    title: t('chat.resetSessionTitle', { label }),
+    message: t('chat.confirmResetSession', { label }),
+    impact: [
+      t('chat.resetSessionImpactHistory'),
+      t('chat.resetSessionImpactContext'),
+    ],
+    confirmText: t('chat.resetSessionBtn'),
+    cancelText: t('chat.resetSessionCancel'),
+  })
   if (!yes) return
   try {
     await wsClient.sessionsReset(_sessionKey)
@@ -1547,7 +1714,7 @@ async function resetCurrentSession() {
 
 function updateSessionTitle() {
   const el = _page?.querySelector('#chat-title')
-  if (el) el.textContent = getDisplayLabel(_sessionKey)
+  if (el) el.textContent = _gatewayOfficialRequested ? t('platform.gatewayOfficial.title') : getDisplayLabel(_sessionKey)
   syncWorkspaceContext(false)
 }
 
@@ -1623,14 +1790,17 @@ function hideCmdPanel() {
 
 function toggleCmdPanel() {
   if (_cmdPanelEl?.style.display === 'block') hideCmdPanel()
-  else { _textarea.value = '/'; showCmdPanel(); _textarea.focus() }
+  else { _textarea.value = '/'; showCmdPanel(); _textarea.focus(); updateSendState() }
 }
 
 // ── 消息发送 ──
 
 function sendMessage() {
+  if (_pendingModelChange) return
+  if (hasPendingQuestion()) { toast(t('chat.questionAnswerFirst'), 'info'); return }
   const text = _textarea.value.trim()
   if (!text && !_attachments.length) return
+  if (_gatewayOfficialRequested && _attachments.length) { toast(t('platform.textOnly'), 'warning'); return }
   if (!wsClient.gatewayReady || !_sessionKey) {
     toast(t('chat.gatewayNotReadySend'), 'warning')
     return
@@ -1642,11 +1812,16 @@ function sendMessage() {
   const attachments = [..._attachments]
   _attachments = []
   renderAttachments()
-  if (_isSending || _isStreaming) { _messageQueue.push({ text, attachments }); return }
+  if (_isSending || _isStreaming || _isAwaitingResponse) { _messageQueue.push({ text, attachments }); return }
   doSend(text, attachments)
 }
 
 async function doSend(text, attachments = []) {
+  if (_gatewayOfficialRequested && attachments.length) { toast(t('platform.textOnly'), 'warning'); return }
+  if (_gatewayOfficialRequested && (!officialGatewayChatValid() || /^\/model(?:\s|$)/i.test(text)) || !_gatewayOfficialRequested && isGatewayOfficialAgent(parseSessionAgent(_sessionKey))) {
+    toast(t('platform.gatewayOfficial.newSessionRequired'), 'info'); return
+  }
+  if (hasPendingQuestion()) return
   if (!wsClient.gatewayReady || !_sessionKey) {
     toast(t('chat.gatewayNotReadySend'), 'warning')
     return
@@ -1658,10 +1833,14 @@ async function doSend(text, attachments = []) {
   })
   showTyping(true)
   _isSending = true
+  _isAwaitingResponse = true
+  updateSendState()
   _startResponseWatchdog()
   try {
-    await wsClient.chatSend(_sessionKey, text, attachments.length ? attachments : undefined)
+    const result = await wsClient.chatSend(_sessionKey, text, attachments.length ? attachments : undefined)
+    if (result?.runId) _currentRunId = result.runId
   } catch (err) {
+    _isAwaitingResponse = false
     showTyping(false)
     _cancelResponseWatchdog()
     _sendTimestamp = 0
@@ -1673,24 +1852,82 @@ async function doSend(text, attachments = []) {
 }
 
 function processMessageQueue() {
-  if (_messageQueue.length === 0 || _isSending || _isStreaming) return
+  if (hasPendingQuestion()) return
+  if (_messageQueue.length === 0 || _isSending || _isStreaming || _isAwaitingResponse) return
   const msg = _messageQueue.shift()
   if (typeof msg === 'string') doSend(msg, [])
   else doSend(msg.text, msg.attachments || [])
 }
 
 function stopGeneration() {
-  if (_currentRunId) wsClient.chatAbort(_sessionKey, _currentRunId).catch(() => {})
+  if (!_sessionKey || (!_currentRunId && !_isStreaming && !_isAwaitingResponse)) return
+  wsClient.chatAbort(_sessionKey, _currentRunId || undefined).catch((err) => {
+    console.warn('[chat] 停止生成失败:', err)
+  })
+  _cancelResponseWatchdog()
+  resetStreamState()
+  onQuestionsChanged()
+}
+
+function hasPendingQuestion() { return !!_questions?.hasPending(_sessionKey) }
+
+function onQuestionsChanged() {
+  if (!_pageActive) return
+  _questionPanel?.render(_sessionKey)
+  if (hasPendingQuestion()) {
+    _waitingQuestionSession = _sessionKey
+    _cancelResponseWatchdog()
+    clearTimeout(_streamSafetyTimer)
+    _streamTimerRevision++
+    clearTimeout(_postFinalCheck)
+    _isAwaitingResponse = true
+    _currentRunId ||= _questions.forSession(_sessionKey).find(r => r.status === 'pending')?.runId || null
+    showTyping(false)
+  } else if (_waitingQuestionSession === _sessionKey && _sessionKey) {
+    _waitingQuestionSession = null
+    // 人工等待不计入输出空闲时间；回答/取消后继续接收原 run 的输出。
+    _isAwaitingResponse = !!(_isStreaming || _currentRunId)
+    if (_isAwaitingResponse) {
+      _sendTimestamp = Date.now()
+      if (_isStreaming) armStreamSafetyTimer()
+      else _startResponseWatchdog()
+      showTyping(true, t('chat.aiProcessing'))
+    } else {
+      showTyping(false)
+      processMessageQueue()
+    }
+  }
+  updateSendState()
+}
+
+function armStreamSafetyTimer() {
+  clearTimeout(_streamSafetyTimer)
+  const revision = ++_streamTimerRevision
+  if (hasPendingQuestion()) return
+  const key = _sessionKey
+  _streamSafetyTimer = setTimeout(async () => {
+    // 事件遗漏/重连时，先向 Gateway 确认是否正等待人工回答。
+    await _questions?.refresh()
+    if (revision !== _streamTimerRevision || !_pageActive || key !== _sessionKey || hasPendingQuestion() || !_isStreaming) return
+    appendSystemMessage(t('chat.streamTimeout'))
+    resetStreamState()
+    processMessageQueue()
+  }, 90000)
 }
 
 // ── 事件处理（参照 clawapp 实现） ──
 
 function handleEvent(msg) {
+  if (_gatewayOfficialRequested && !officialGatewayChatValid()) return
   const { event, payload } = msg
   if (!payload) return
+  if (_questions?.handleEvent(msg)) return
 
   // ── 处理所有 agent 事件（OpenClaw 4.5+ 结构化进度） ──
   if (event === 'agent') {
+    // 其他 Agent 的活动既不更新当前聊天提示，也不延长它的超时。
+    if (payload.sessionKey ? payload.sessionKey !== _sessionKey : !payload.runId || payload.runId !== _currentRunId) return
+    if (hasPendingQuestion()) return
     // 任何 agent 事件都说明 OpenClaw 在活跃处理，重置看门狗
     _resetWatchdogOnActivity()
 
@@ -1788,6 +2025,28 @@ function handleEvent(msg) {
   }
 }
 
+// 只在已确认的错误上下文识别安全文案，普通成功正文不参与判断。
+function officialGatewayErrorCode(...values) {
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    const text = value.trim()
+    if (text === OFFICIAL_TOOL_LIMIT_TEXT || /\bofficial_tool_limit_exceeded\b/.test(text)) return 'official_tool_limit_exceeded'
+    if (/\bofficial_unsupported_content\b/.test(text)) return 'official_unsupported_content'
+  }
+  return 'official_request_recovery_required'
+}
+
+function officialGatewayErrorText(code) {
+  return t(code === 'official_tool_limit_exceeded' ? 'platform.gatewayOfficial.toolLimit'
+    : code === 'official_unsupported_content' ? 'platform.textOnly' : 'platform.gatewayOfficial.pending')
+}
+
+function messageErrorText(message) {
+  if (typeof message?.content === 'string') return message.content
+  if (Array.isArray(message?.content)) return message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+  return typeof message?.text === 'string' ? message.text : ''
+}
+
 function handleChatEvent(payload) {
   const hostedSessionKey = getHostedBoundSessionKey()
   const isCurrentSession = !payload.sessionKey || !_sessionKey || payload.sessionKey === _sessionKey
@@ -1812,7 +2071,7 @@ function handleChatEvent(payload) {
 
     if (payload.state === 'error' && _hostedSessionConfig?.enabled) {
       _hostedRuntime.errorCount = (_hostedRuntime.errorCount || 0) + 1
-      _hostedRuntime.lastError = payload.errorMessage || payload.error?.message || t('common.error')
+      _hostedRuntime.lastError = payload.errorMessage || payload.error?.message || t('common.errorLabel')
       _hostedRuntime.pending = false
       if (_hostedRuntime.errorCount >= _hostedSessionConfig.retryLimit) {
         _hostedRuntime.status = HOSTED_STATUS.ERROR
@@ -1823,11 +2082,11 @@ function handleChatEvent(payload) {
     return
   }
 
-  const { state } = payload
+  const state = _gatewayOfficialRequested && payload.state === 'final' && payload.message?.role === 'assistant' && payload.message.stopReason === 'error' ? 'error' : payload.state
   const runId = payload.runId
 
   // 重复 run 过滤：跳过已完成的 runId 的后续事件（Gateway 可能对同一消息触发多个 run）
-  if (runId && state === 'final' && _seenRunIds.has(runId)) {
+  if (runId && (state === 'final' || _gatewayOfficialRequested && state === 'error') && _seenRunIds.has(runId)) {
     console.log('[chat] 跳过重复 final, runId:', runId)
     return
   }
@@ -1838,13 +2097,17 @@ function handleChatEvent(payload) {
 
   if (state === 'delta') {
     _cancelResponseWatchdog()
+    _isAwaitingResponse = false
     const c = extractChatContent(payload.message)
     if (c?.images?.length) _currentAiImages = c.images
     if (c?.videos?.length) _currentAiVideos = c.videos
     if (c?.audios?.length) _currentAiAudios = c.audios
     if (c?.files?.length) _currentAiFiles = c.files
     if (c?.tools?.length) _currentAiTools = c.tools
-    if (c?.text && c.text.length > _currentAiText.length) {
+    // 增量 delta 协议下，当输出文本不是前缀扩展时（例如内容回滚或重排），
+    // 对端会带 replace=true，此时新文本可能比当前缓存短，必须无条件覆盖，否则会丢失最新内容。
+    const isReplace = payload.replace === true
+    if (c?.text && (isReplace || c.text.length > _currentAiText.length)) {
       showTyping(false)
       if (!_currentAiBubble) {
         _currentAiBubble = createStreamBubble()
@@ -1854,21 +2117,10 @@ function handleChatEvent(payload) {
         updateSendState()
       }
       _currentAiText = c.text
-      // 每次收到 delta 重置安全超时（90s 无新 delta 则强制结束）
-      clearTimeout(_streamSafetyTimer)
-      _streamSafetyTimer = setTimeout(() => {
-        if (_isStreaming) {
-          console.warn('[chat] 流式输出超时（90s 无新数据），强制结束')
-          if (_currentAiBubble && _currentAiText) {
-            _currentAiBubble.innerHTML = renderMarkdown(_currentAiText)
-          }
-          appendSystemMessage(t('chat.streamTimeout'))
-          resetStreamState()
-          processMessageQueue()
-        }
-      }, 90000)
       throttledRender()
     }
+    if (_isStreaming) armStreamSafetyTimer()
+    if (hasPendingQuestion()) onQuestionsChanged()
     return
   }
 
@@ -1905,8 +2157,9 @@ function handleChatEvent(payload) {
     // 如果流式阶段没有创建 bubble，从 final message 中提取
     if (!_currentAiBubble && hasContent) {
       _currentAiBubble = createStreamBubble()
-      _currentAiText = finalText
     }
+    // final 是权威全文，不沿用最后一帧不完整的 delta。
+    if (finalText) _currentAiText = finalText
     if (_currentAiBubble) {
       if (_currentAiText) _currentAiBubble.innerHTML = renderMarkdown(_currentAiText)
       appendImagesToEl(_currentAiBubble, _currentAiImages)
@@ -1966,6 +2219,7 @@ function handleChatEvent(payload) {
       }
     }
     resetStreamState()
+    onQuestionsChanged()
     _schedulePostFinalCheck()
     processMessageQueue()
     return
@@ -1983,7 +2237,7 @@ function handleChatEvent(payload) {
   }
 
   if (state === 'error') {
-    const errMsg = payload.errorMessage || payload.error?.message || t('common.error')
+    let errMsg = payload.errorMessage || payload.error?.message || t('common.errorLabel')
 
     // 连接级错误（origin/pairing/auth）拦截，不作为聊天消息显示
     if (/origin not allowed|NOT_PAIRED|PAIRING_REQUIRED|auth.*fail/i.test(errMsg)) {
@@ -1994,6 +2248,32 @@ function handleChatEvent(payload) {
         const desc = document.getElementById('chat-connect-desc')
         if (desc) desc.textContent = t('chat.connectionRejected')
       }
+      return
+    }
+
+    if (_gatewayOfficialRequested) {
+      _cancelResponseWatchdog()
+      const errorText = messageErrorText(payload.message)
+      const sameStream = !!runId && runId === _currentRunId
+      // 实时错误终态可能不再携带正文，只复用当前同一 run 的完全匹配安全句。
+      const streamedErrorText = sameStream && _currentAiText.trim() === OFFICIAL_TOOL_LIMIT_TEXT ? OFFICIAL_TOOL_LIMIT_TEXT : ''
+      errMsg = officialGatewayErrorText(officialGatewayErrorCode(payload.errorMessage, payload.error?.message, errorText, streamedErrorText))
+      const failureText = streamedErrorText || errorText.trim()
+      // SDK 可先发错误正文再发终态；相同失败正文不保留为成功气泡，实际部分回复仍保留。
+      if (sameStream && (failureText === OFFICIAL_TOOL_LIMIT_TEXT || OFFICIAL_ERROR_CODES.has(failureText)) && _currentAiText.trim() === failureText) {
+        _currentAiText = ''
+        if (!_currentAiImages.length && !_currentAiVideos.length && !_currentAiAudios.length && !_currentAiFiles.length && !_currentAiTools.length) {
+          _currentAiBubble?.parentElement?.remove()
+          _currentAiBubble = null
+        }
+      }
+      if (runId) {
+        _seenRunIds.add(runId)
+        if (_seenRunIds.size > 200) _seenRunIds.delete(_seenRunIds.values().next().value)
+      }
+      resetStreamState()
+      appendSystemMessage(`${t('chat.errorPrefix')}${errMsg}`)
+      // 失败后等待用户明确处理，不自动推进已排队输入。
       return
     }
 
@@ -2192,7 +2472,7 @@ function formatFileSize(bytes) {
 
 /** 创建流式 AI 气泡 */
 function createStreamBubble() {
-  if (!_messagesEl || !_typingEl) return null
+  if (!_messagesEl || !_messagesEl.isConnected || !_typingEl) return null
   showTyping(false)
   const wrap = document.createElement('div')
   wrap.className = 'msg msg-ai'
@@ -2200,8 +2480,7 @@ function createStreamBubble() {
   bubble.className = 'msg-bubble'
   bubble.innerHTML = '<span class="stream-cursor"></span>'
   wrap.appendChild(bubble)
-  _messagesEl.insertBefore(wrap, _typingEl)
-  scrollToBottom()
+  insertMessageNode(wrap)
   return bubble
 }
 
@@ -2231,6 +2510,7 @@ const WATCHDOG_INTERVAL = 15000  // 15s 轮询间隔
 const ULTIMATE_TIMEOUT = 180000  // 3 分钟终极超时
 
 function _startResponseWatchdog() {
+  if (hasPendingQuestion()) return
   // 只清除轮询定时器，不清除终极超时（终极超时应持续到收到响应）
   clearTimeout(_responseWatchdog)
   _responseWatchdog = null
@@ -2238,9 +2518,12 @@ function _startResponseWatchdog() {
 
   // 启动终极超时（3分钟内如果没有收到任何 chat 事件则放弃）
   if (!_ultimateTimer) {
-    _ultimateTimer = setTimeout(() => {
+    const key = _sessionKey
+    _ultimateTimer = setTimeout(async () => {
       _ultimateTimer = null
-      if (!_isStreaming && _sessionKey && _pageActive) {
+      const sentAt = _sendTimestamp
+      await _questions?.refresh()
+      if (!_isStreaming && _isAwaitingResponse && key === _sessionKey && sentAt === _sendTimestamp && !hasPendingQuestion() && _pageActive) {
         console.warn('[chat] 终极超时: 3分钟无 chat 回复')
         showTyping(false)
         appendSystemMessage(t('chat.responseTimeout', { seconds: Math.round(ULTIMATE_TIMEOUT / 1000) }))
@@ -2254,7 +2537,9 @@ function _startResponseWatchdog() {
   _responseWatchdog = setTimeout(async () => {
     _responseWatchdog = null
     // 如果还在等待（未开始流式），强制刷新历史
-    if (!_isStreaming && _sessionKey && _messagesEl && _pageActive) {
+    if (!_isStreaming && _sessionKey && _messagesEl && _pageActive && !hasPendingQuestion()) {
+      await _questions?.refresh()
+      if (hasPendingQuestion() || !_pageActive) return
       const elapsed = Math.round((Date.now() - _sendTimestamp) / 1000)
       console.log(`[chat] 响应看门狗触发：${elapsed}s 无 delta，刷新历史`)
       const oldHash = _lastHistoryHash
@@ -2277,25 +2562,11 @@ function _startResponseWatchdog() {
 }
 
 function _resetWatchdogOnActivity() {
-  // agent 事件说明 OpenClaw 在活跃处理，重置轮询看门狗（但不重置终极超时）
-  if (_responseWatchdog) {
-    clearTimeout(_responseWatchdog)
-    _responseWatchdog = setTimeout(async () => {
-      _responseWatchdog = null
-      if (!_isStreaming && _sessionKey && _messagesEl && _pageActive) {
-        const elapsed = _sendTimestamp ? Math.round((Date.now() - _sendTimestamp) / 1000) : 0
-        console.log(`[chat] agent 活跃后看门狗触发：${elapsed}s`)
-        const oldHash = _lastHistoryHash
-        _lastHistoryHash = ''
-        await loadHistory()
-        if (_lastHistoryHash && _lastHistoryHash !== oldHash) {
-          showTyping(false)
-          _cancelUltimateTimer()
-        } else {
-          _startResponseWatchdog()
-        }
-      }
-    }, WATCHDOG_INTERVAL)
+  if (hasPendingQuestion()) return
+  if (_isStreaming) armStreamSafetyTimer()
+  if (_isAwaitingResponse) {
+    _cancelUltimateTimer()
+    _startResponseWatchdog()
   }
 }
 
@@ -2311,6 +2582,7 @@ function _cancelUltimateTimer() {
 }
 
 function _schedulePostFinalCheck() {
+  if (hasPendingQuestion()) return
   clearTimeout(_postFinalCheck)
   _postFinalCheck = setTimeout(async () => {
     _postFinalCheck = null
@@ -2325,6 +2597,7 @@ function _schedulePostFinalCheck() {
 
 function resetStreamState() {
   clearTimeout(_streamSafetyTimer)
+  _streamTimerRevision++
   clearInterval(_typingElapsedInterval)
   _typingElapsedInterval = null
   if (_currentAiBubble && (_currentAiText || _currentAiImages.length || _currentAiVideos.length || _currentAiAudios.length || _currentAiFiles.length || _currentAiTools.length)) {
@@ -2346,6 +2619,7 @@ function resetStreamState() {
   _currentAiTools = []
   _currentRunId = null
   _isStreaming = false
+  _isAwaitingResponse = false
   _streamStartTime = 0
   _lastErrorMsg = null
   _errorTimer = null
@@ -2357,6 +2631,7 @@ function resetStreamState() {
 // ── 历史消息加载 ──
 
 async function loadHistory() {
+  if (_gatewayOfficialRequested && !officialGatewayChatValid()) return
   if (!_sessionKey || !_messagesEl) return
   _isLoadingHistory = true
   const hasExisting = _messagesEl.querySelector('.msg')
@@ -2371,6 +2646,8 @@ async function loadHistory() {
         else if (msg.role === 'assistant') {
           const images = (msg.attachments || []).filter(a => a.category === 'image').map(a => ({ mediaType: a.mimeType, data: a.content, url: a.url }))
           appendAiMessage(msg.content || '', msgTime, images, [], [], [], [])
+        } else if (_gatewayOfficialRequested && msg.role === 'system' && OFFICIAL_ERROR_CODES.has(msg.content)) {
+          appendSystemMessage(`${t('chat.errorPrefix')}${officialGatewayErrorText(msg.content)}`)
         }
       })
       scrollToBottom()
@@ -2384,17 +2661,13 @@ async function loadHistory() {
       return
     }
     const deduped = dedupeHistory(result.messages)
-    const hash = deduped.map(m => `${m.role}:${(m.text || '').length}`).join('|')
+    const hash = deduped.map(m => `${m.role}:${m.errorCode || ''}:${(m.text || '').length}`).join('|')
     if (hash === _lastHistoryHash && hasExisting) return
     _lastHistoryHash = hash
 
     // 正在发送/流式输出时不全量重绘，避免覆盖本地乐观渲染
     if (hasExisting && (_isSending || _isStreaming || _messageQueue.length > 0)) {
-      saveMessages(result.messages.map(m => {
-        const c = extractContent(m)
-        const role = (m.role === 'tool' || m.role === 'toolResult') ? 'assistant' : m.role
-        return { id: m.id || uuid(), sessionKey: _sessionKey, role, content: c?.text || '', timestamp: m.timestamp || Date.now() }
-      }))
+      saveMessages(result.messages.map(historyCacheMessage))
       _isLoadingHistory = false
       return
     }
@@ -2414,16 +2687,14 @@ async function loadHistory() {
         appendUserMessage(msg.text, userAtts, msgTime)
       } else if (msg.role === 'assistant') {
         appendAiMessage(msg.text, msgTime, msg.images, msg.videos, msg.audios, msg.files, msg.tools)
+      } else if (_gatewayOfficialRequested && msg.role === 'system' && msg.errorCode) {
+        appendSystemMessage(`${t('chat.errorPrefix')}${msg.text}`)
       }
     })
     if (hasOmittedImages) {
       appendSystemMessage(t('chat.imageHistoryHint'))
     }
-    saveMessages(result.messages.map(m => {
-      const c = extractContent(m)
-      const role = (m.role === 'tool' || m.role === 'toolResult') ? 'assistant' : m.role
-      return { id: m.id || uuid(), sessionKey: _sessionKey, role, content: c?.text || '', timestamp: m.timestamp || Date.now() }
-    }))
+    saveMessages(result.messages.map(historyCacheMessage))
     scrollToBottom()
   } catch (e) {
     console.error('[chat] loadHistory error:', e)
@@ -2433,11 +2704,18 @@ async function loadHistory() {
   }
 }
 
+function historyCacheMessage(message) {
+  const content = extractContent(message)
+  const role = content.errorCode ? 'system' : (message.role === 'tool' || message.role === 'toolResult') ? 'assistant' : message.role
+  // 消息库只保留 role/content；错误缓存为白名单代码，不存未知错误原文。
+  return { id: message.id || uuid(), sessionKey: _sessionKey, role, content: content.errorCode || content.text || '', timestamp: message.timestamp || Date.now() }
+}
+
 function dedupeHistory(messages) {
   const deduped = []
   for (const msg of messages) {
-    const role = (msg.role === 'tool' || msg.role === 'toolResult') ? 'assistant' : msg.role
     const c = extractContent(msg)
+    const role = c.errorCode ? 'system' : (msg.role === 'tool' || msg.role === 'toolResult') ? 'assistant' : msg.role
     if (!c.text && !c.images.length && !c.videos.length && !c.audios.length && !c.files.length && !c.tools.length) continue
     const tools = (c.tools || []).map(t => {
       const id = t.id || t.tool_call_id
@@ -2447,6 +2725,7 @@ function dedupeHistory(messages) {
     const last = deduped[deduped.length - 1]
     if (last && last.role === role) {
       if (role === 'user' && last.text === c.text) continue
+      if (c.errorCode && last.errorCode === c.errorCode) continue
       if (role === 'assistant') {
         // 同文本去重（Gateway 重试产生的重复回复）
         if (c.text && last.text === c.text) continue
@@ -2460,12 +2739,16 @@ function dedupeHistory(messages) {
         continue
       }
     }
-    deduped.push({ role, text: c.text, images: c.images, videos: c.videos, audios: c.audios, files: c.files, tools, timestamp: msg.timestamp })
+    deduped.push({ role, text: c.text, errorCode: c.errorCode, images: c.images, videos: c.videos, audios: c.audios, files: c.files, tools, timestamp: msg.timestamp })
   }
   return deduped
 }
 
 function extractContent(msg) {
+  if (_gatewayOfficialRequested && msg.role === 'assistant' && msg.stopReason === 'error') {
+    const errorCode = officialGatewayErrorCode(msg.errorMessage, messageErrorText(msg))
+    return { text: officialGatewayErrorText(errorCode), errorCode, images: [], videos: [], audios: [], files: [], tools: [] }
+  }
   const tools = []
   collectToolsFromMessage(msg, tools)
   if (msg.role === 'tool' || msg.role === 'toolResult') {
@@ -2551,6 +2834,7 @@ function extractContent(msg) {
 // ── DOM 操作 ──
 
 function appendUserMessage(text, attachments = [], msgTime) {
+  if (!_messagesEl || !_messagesEl.isConnected) return
   const wrap = document.createElement('div')
   wrap.className = 'msg msg-user'
   const bubble = document.createElement('div')
@@ -2607,11 +2891,11 @@ function appendUserMessage(text, attachments = [], msgTime) {
 
   wrap.appendChild(bubble)
   wrap.appendChild(meta)
-  _messagesEl.insertBefore(wrap, _typingEl)
-  scrollToBottom()
+  insertMessageNode(wrap)
 }
 
 function appendAiMessage(text, msgTime, images, videos, audios, files, tools) {
+  if (!_messagesEl || !_messagesEl.isConnected) return
   const wrap = document.createElement('div')
   wrap.className = 'msg msg-ai'
   const bubble = document.createElement('div')
@@ -2634,8 +2918,7 @@ function appendAiMessage(text, msgTime, images, videos, audios, files, tools) {
 
   wrap.appendChild(bubble)
   wrap.appendChild(meta)
-  _messagesEl.insertBefore(wrap, _typingEl)
-  scrollToBottom()
+  insertMessageNode(wrap)
 }
 
 /** 渲染图片到消息气泡（支持 Anthropic/OpenAI/直接格式） */
@@ -2833,10 +3116,17 @@ function showLightbox(src) {
 }
 
 function appendSystemMessage(text) {
+  if (!_messagesEl || !_messagesEl.isConnected) return
   const wrap = document.createElement('div')
   wrap.className = 'msg msg-system'
   wrap.textContent = text
-  _messagesEl.insertBefore(wrap, _typingEl)
+  insertMessageNode(wrap)
+}
+
+function insertMessageNode(wrap) {
+  if (!_messagesEl || !_messagesEl.isConnected) return
+  if (_typingEl && _typingEl.parentNode === _messagesEl) _messagesEl.insertBefore(wrap, _typingEl)
+  else _messagesEl.appendChild(wrap)
   scrollToBottom()
 }
 
@@ -2882,13 +3172,12 @@ function showTyping(show, hint) {
 
 function showCompactionHint(show) {
   let hint = _page?.querySelector('#compaction-hint')
-  if (show && !hint && _messagesEl) {
+  if (show && !hint && _messagesEl?.isConnected) {
     hint = document.createElement('div')
     hint.id = 'compaction-hint'
     hint.className = 'msg msg-system compaction-hint'
     hint.innerHTML = `🗜️ ${t('chat.compacting')}`
-    _messagesEl.insertBefore(hint, _typingEl)
-    scrollToBottom()
+    insertMessageNode(hint)
   } else if (!show && hint) {
     hint.remove()
   }
@@ -2907,15 +3196,17 @@ function isAtBottom() {
 
 function updateSendState() {
   if (!_sendBtn || !_textarea) return
-  if (_isStreaming) {
-    _sendBtn.disabled = false
-    _sendBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>'
-    _sendBtn.title = t('chat.cmdStopGen')
-  } else {
-    _sendBtn.disabled = !_textarea.value.trim() && !_attachments.length
-    _sendBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>'
-    _sendBtn.title = t('chat.send')
-  }
+  if (_gatewayOfficialRequested && !officialGatewayChatValid()) { _sendBtn.disabled = true; return }
+  const stopping = _isStreaming || _isAwaitingResponse
+  const action = stopping ? 'stop' : 'send'
+  _sendBtn.disabled = !stopping && (!!_pendingModelChange || !_textarea.value.trim() && !_attachments.length)
+  _sendBtn.title = t(stopping ? 'chat.cmdStopGen' : 'chat.send')
+  // 点击图标时输入框会先触发 change；同一动作下替换按下的 SVG 会让浏览器取消 click。
+  if (_sendBtn.dataset.action === action) return
+  _sendBtn.dataset.action = action
+  _sendBtn.innerHTML = stopping
+    ? '<svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>'
 }
 
 function updateStatusDot(status) {
@@ -3147,6 +3438,7 @@ function appendHostedTarget(text) {
 }
 
 function maybeTriggerHostedRun() {
+  if (_questions?.hasPending(getHostedBoundSessionKey())) return
   if (!_hostedSessionConfig?.enabled) return
   if (_hostedRuntime.status === HOSTED_STATUS.IDLE || _hostedRuntime.status === HOSTED_STATUS.PAUSED || _hostedRuntime.status === HOSTED_STATUS.ERROR) return
   if (_hostedRuntime.pending || _hostedBusy) return
@@ -3192,6 +3484,7 @@ function detectStopFromText(text) {
 }
 
 async function runHostedAgentStep() {
+  if (_questions?.hasPending(getHostedBoundSessionKey())) return
   if (_hostedBusy || !_hostedSessionConfig?.enabled) return
   const prompt = (_hostedSessionConfig.prompt || '').trim()
   const hostedSessionKey = getHostedBoundSessionKey() || getHostedSessionKey()
@@ -3365,20 +3658,30 @@ function normalizeHostedBaseUrl(raw, apiType) {
 }
 
 function appendHostedOutput(text) {
-  if (!text || !_messagesEl) return
+  if (!text || !_messagesEl || !_messagesEl.isConnected) return
   const hostedSessionKey = getHostedBoundSessionKey()
   if (hostedSessionKey && _sessionKey && hostedSessionKey !== _sessionKey) return
   const wrap = document.createElement('div')
   wrap.className = 'msg msg-system msg-hosted'
   wrap.textContent = `[${t('chat.hostedAgent')}] ${text}`
-  _messagesEl.insertBefore(wrap, _typingEl)
-  scrollToBottom()
+  insertMessageNode(wrap)
 }
 
 // ── 页面离开清理 ──
 
 export function cleanup() {
+  _gatewayOfficialOff?.()
+  _gatewayOfficialOff = null
+  _gatewayOfficialContext = null
+  _gatewayOfficialInvalid = false
+  _gatewayOfficialRequested = false
   _pageActive = false
+  _questions?.dispose()
+  _questionPanel?.dispose()
+  _questions = null
+  _questionPanel = null
+  _waitingQuestionSession = null
+  _streamTimerRevision++
   if (_unsubEvent) { _unsubEvent(); _unsubEvent = null }
   if (_unsubReady) { _unsubReady(); _unsubReady = null }
   if (_unsubStatus) { _unsubStatus(); _unsubStatus = null }
@@ -3390,6 +3693,7 @@ export function cleanup() {
   clearTimeout(_postFinalCheck)
   _postFinalCheck = null
   if (_hostedAbort) { _hostedAbort.abort(); _hostedAbort = null }
+  _pendingModelChange = null
   _sessionKey = null
   _page = null
   _messagesEl = null
@@ -3410,21 +3714,19 @@ export function cleanup() {
   _currentRunId = null
   _isStreaming = false
   _isSending = false
+  _isAwaitingResponse = false
   _messageQueue = []
   _lastHistoryHash = ''
   _hostedBtn = null
   _hostedPanelEl = null
   _hostedBadgeEl = null
   _hostedPromptEl = null
-  _hostedEnableEl = null
   _hostedMaxStepsEl = null
   _hostedStepDelayEl = null
   _hostedRetryLimitEl = null
   _hostedSaveBtn = null
-  _hostedPauseBtn = null
   _hostedStopBtn = null
   _hostedCloseBtn = null
-  _hostedGlobalSyncEl = null
   _hostedSessionConfig = null
   _hostedDefaults = null
   _hostedRuntime = { ...HOSTED_RUNTIME_DEFAULT }

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Панель управления OpenClaw & Hermes Agent со встроенным ИИ-ассистентом — Управление мульти-движковыми AI фреймворками
+  Мульти-движковая панель AI-агентов со встроенным ИИ-ассистентом — OpenClaw, Hermes, DSH, OpenCode и Pi
 </p>
 
 <p align="center">
@@ -25,34 +25,23 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel Showcase">
+  <img src="docs/feature-showcase.gif" width="800" alt="Демонстрация настройки моделей ClawPanel">
 </p>
 
-ClawPanel — это визуальная панель управления, поддерживающая несколько фреймворков AI-агентов, сейчас с двойной поддержкой [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation) и [Hermes Agent](https://github.com/nousresearch/hermes-agent). Со **встроенным интеллектуальным ИИ-ассистентом**, который помогает установить, автоматически диагностировать конфигурации, устранять неполадки и исправлять ошибки. 8 инструментов + 4 режима + интерактивный Q&A — удобное управление для новичков и экспертов.
+ClawPanel — это визуальная панель для нескольких фреймворков AI-агентов: [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) и экспериментального [Pi](https://github.com/earendil-works/pi). Встроенный интеллектуальный ИИ-ассистент помогает устанавливать, диагностировать конфигурации и устранять неполадки.
 
-> 🌐 **Сайт**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Скачать**: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **Сайт**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Скачать**: [официальный центр загрузки](https://claw.qt.cool/download) | Резерв: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
 
-### 🎁 QingchenCloud AI API
+### 🌐 Аккаунт сайта и официальные модели
 
-> Внутренняя платформа технического тестирования, доступна для отдельных пользователей. Ежедневный вход для получения кредитов.
-
-<p align="center">
-  <a href="https://gpt.qt.cool"><img src="https://img.shields.io/badge/🔑 QingchenCloud AI-gpt.qt.cool-6366f1?style=for-the-badge" alt="QingchenCloud AI"></a>
-</p>
-
-- **Ежедневные кредиты** — Ежедневный вход + приглашение друзей для получения тестовых кредитов
-- **API, совместимый с OpenAI** — Бесшовная интеграция с OpenClaw
-- **Политика ресурсов** — Ограничение скорости + лимит запросов, возможна очередь в пиковые часы
-- **Доступность моделей** — Модели/API зависят от актуального отображения на странице, возможна ротация версий
-
-> ⚠️ **Соответствие**: Только для технического тестирования. Незаконное использование или обход механизмов безопасности запрещены. Храните API Key в безопасности. Правила регулируются актуальной политикой платформы.
+[claw.qt.cool](https://claw.qt.cool) — официальный сайт ClawPanel. Подключив аккаунт сайта, вы можете использовать **официальные модели** во встроенном помощнике и каждом движке без собственного API-ключа. Кредиты, использование и награды за приглашения управляются на сайте. Ваши ключи и локальная конфигурация остаются независимыми и переключаются в любой момент; вход можно пропустить и продолжать пользоваться своим ключом.
 
 ### 🔥 Поддержка плат разработки / Встраиваемых устройств
 
 - **Orange Pi / Raspberry Pi / RK3588** — `npm run serve` для запуска
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — Автоопределение архитектуры
-- Без Rust / Tauri / GUI — **только Node.js 18+**
+- Rust / Tauri / GUI не нужны. Базовый Web требует **Node.js 18+**; для проверки всех движков рекомендуется Node.js 24.16.0+ (24.x). OpenClaw проверяется по требованию `engines.node` установленной версии.
 
 ## Сообщество
 
@@ -60,6 +49,8 @@ ClawPanel — это визуальная панель управления, п�
 
 <p align="center">
   <a href="https://discord.gg/U9AttmsNHh"><strong>Discord</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://t.me/clawpanel"><strong>Telegram</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qingchencloud/clawpanel/discussions"><strong>Discussions</strong></a>
   &nbsp;·&nbsp;
@@ -69,7 +60,7 @@ ClawPanel — это визуальная панель управления, п�
 ## Возможности
 
 - **🤖 ИИ-ассистент (Новый)** — Встроенный ИИ-ассистент, 4 режима + 8 инструментов + интерактивный Q&A
-- **🧩 Мульти-движковая архитектура** — Поддержка OpenClaw и Hermes Agent, свободное переключение, независимое управление
+- **🧩 Мульти-движковая архитектура** — Поддержка OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode и экспериментального Pi, свободное переключение и независимое управление
 - **🤖 Чат Hermes Agent** — Встроенный интерфейс чата Hermes Agent, визуализация вызовов инструментов, доступ к файлам, SSE стриминг
 - **🖼️ Распознавание изображений** — Вставьте скриншот или перетащите изображение, ИИ автоматически анализирует
 - **Панель мониторинга** — Обзор системы, мониторинг сервисов в реальном времени
@@ -84,13 +75,12 @@ ClawPanel — это визуальная панель управления, п�
 - **Запланированные задачи** — Выполнение по расписанию Cron, многоканальная доставка
 - **Просмотр логов** — Логи в реальном времени из нескольких источников и поиск
 - **Управление памятью** — Просмотр/редактирование файлов памяти, экспорт ZIP, переключение агентов
-- **QingchenCloud AI API** — Внутренняя тестовая платформа, совместимая с OpenAI
 - **Расширения** — Управление туннелями cftunnel, мониторинг ClawApp
 - **О программе** — Информация о версии, ссылки сообщества, связанные проекты
 
 ## Скачать и установить
 
-Перейдите на [Releases](https://github.com/qingchencloud/clawpanel/releases/latest) для последней версии:
+Перейдите в [официальный центр загрузки](https://claw.qt.cool/download) за последней версией. GitHub Releases остается резервным вариантом:
 
 | Платформа | Установщик |
 |----------|-----------|
@@ -110,11 +100,11 @@ curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/script
 ```bash
 docker run -d --name clawpanel --restart unless-stopped \
   -p 1420:1420 -v clawpanel-data:/root/.openclaw \
-  node:22-slim \
+  node:24.16.0-slim \
   sh -c "apt-get update && apt-get install -y git && \
-    npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com && \
+    npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com && \
     git clone https://github.com/qingchencloud/clawpanel.git /app && \
-    cd /app && npm install && npm run build && npm run serve"
+    cd /app && npm ci && npm run build && npm run serve"
 ```
 
 ## Быстрый старт

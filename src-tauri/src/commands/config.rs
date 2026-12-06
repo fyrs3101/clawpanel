@@ -4,9 +4,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::models::types::VersionInfo;
@@ -140,6 +141,259 @@ fn parse_version(value: &str) -> Vec<u32> {
         .collect()
 }
 
+fn parse_node_version_triplet(value: &str) -> Option<[u32; 3]> {
+    let parts = parse_version(value);
+    if parts.is_empty() {
+        return None;
+    }
+    Some([
+        *parts.first().unwrap_or(&0),
+        *parts.get(1).unwrap_or(&0),
+        *parts.get(2).unwrap_or(&0),
+    ])
+}
+
+fn cmp_version_triplet(left: [u32; 3], right: [u32; 3]) -> std::cmp::Ordering {
+    left.cmp(&right)
+}
+
+fn node_version_satisfies_clause(version: [u32; 3], clause: &str) -> bool {
+    let clause = clause.trim();
+    if clause.is_empty() || clause == "*" {
+        return true;
+    }
+
+    if let Some(raw) = clause.strip_prefix(">=") {
+        return parse_node_version_triplet(raw)
+            .map(|min| cmp_version_triplet(version, min).is_ge())
+            .unwrap_or(false);
+    }
+    if let Some(raw) = clause.strip_prefix("<=") {
+        return parse_node_version_triplet(raw)
+            .map(|max| cmp_version_triplet(version, max).is_le())
+            .unwrap_or(false);
+    }
+    if let Some(raw) = clause.strip_prefix('>') {
+        return parse_node_version_triplet(raw)
+            .map(|min| cmp_version_triplet(version, min).is_gt())
+            .unwrap_or(false);
+    }
+    if let Some(raw) = clause.strip_prefix('<') {
+        return parse_node_version_triplet(raw)
+            .map(|max| cmp_version_triplet(version, max).is_lt())
+            .unwrap_or(false);
+    }
+    if let Some(raw) = clause.strip_prefix('^') {
+        let Some(min) = parse_node_version_triplet(raw) else {
+            return false;
+        };
+        let max = [min[0].saturating_add(1), 0, 0];
+        return cmp_version_triplet(version, min).is_ge()
+            && cmp_version_triplet(version, max).is_lt();
+    }
+    parse_node_version_triplet(clause)
+        .map(|target| version == target)
+        .unwrap_or(false)
+}
+
+fn node_version_satisfies_requirement(version: &str, requirement: &str) -> bool {
+    let Some(version) = parse_node_version_triplet(version) else {
+        return false;
+    };
+    let requirement = requirement.trim();
+    if requirement.is_empty() {
+        return true;
+    }
+    requirement.split("||").any(|range| {
+        range
+            .split_whitespace()
+            .all(|clause| node_version_satisfies_clause(version, clause))
+    })
+}
+
+fn read_package_json_field(path: &std::path::Path, pointer: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&content)
+        .ok()?
+        .pointer(pointer)?
+        .as_str()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+const OPENCLAW_NODE_22_19_VERSION_FLOOR: &str = "2026.6.5";
+const OPENCLAW_NODE_22_19_REQUIREMENT: &str = ">=22.19.0";
+const OPENCLAW_NODE_7_1_VERSION_FLOOR: &str = "2026.7.1";
+const OPENCLAW_NODE_7_1_REQUIREMENT: &str = ">=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0";
+const OPENCLAW_NODE_9_4_REQUIREMENT: &str = ">=24.16.0 <25 || >=26.1.0";
+
+fn fallback_openclaw_node_requirement(version: &str) -> Option<&'static str> {
+    let version = parse_version(&base_version(version));
+    if version >= parse_version("2026.9.4") {
+        return Some(OPENCLAW_NODE_9_4_REQUIREMENT);
+    }
+    if version >= parse_version(OPENCLAW_NODE_7_1_VERSION_FLOOR) {
+        return Some(OPENCLAW_NODE_7_1_REQUIREMENT);
+    }
+    if version >= parse_version(OPENCLAW_NODE_22_19_VERSION_FLOOR) {
+        return Some(OPENCLAW_NODE_22_19_REQUIREMENT);
+    }
+    None
+}
+
+fn cli_source_prefers_zh_package(cli_source: &str) -> bool {
+    matches!(cli_source, "npm-zh" | "standalone" | "portable")
+}
+
+pub(crate) fn find_openclaw_package_json(cli_path: &std::path::Path) -> Option<PathBuf> {
+    let dir = cli_path.parent()?;
+    let cli_source = crate::utils::classify_cli_source(&cli_path.to_string_lossy());
+    let pkg_names: &[&str] = if cli_source_prefers_zh_package(&cli_source) {
+        &["@qingchencloud/openclaw-zh", "openclaw"]
+    } else {
+        &["openclaw", "@qingchencloud/openclaw-zh"]
+    };
+
+    let mut current = Some(dir);
+    while let Some(candidate_dir) = current {
+        let own_pkg = candidate_dir.join("package.json");
+        if let Some(name) = read_package_json_field(&own_pkg, "/name") {
+            if name == "openclaw" || name == "@qingchencloud/openclaw-zh" {
+                return Some(own_pkg);
+            }
+        }
+        current = candidate_dir.parent();
+    }
+
+    for base in [Some(dir), dir.parent()].into_iter().flatten() {
+        for pkg_name in pkg_names {
+            let pkg = base
+                .join("node_modules")
+                .join(pkg_name)
+                .join("package.json");
+            if pkg.is_file() {
+                return Some(pkg);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn openclaw_node_requirement() -> Option<String> {
+    let cli_path = crate::utils::resolve_openclaw_cli_path()?;
+    let cli_path_ref = std::path::Path::new(&cli_path);
+    let pkg_json = find_openclaw_package_json(cli_path_ref);
+    if let Some(pkg_json) = pkg_json.as_ref() {
+        if let Some(requirement) = read_package_json_field(pkg_json, "/engines/node")
+            .filter(|requirement| !requirement.trim().is_empty())
+        {
+            return Some(requirement);
+        }
+    }
+    let installed_version = pkg_json
+        .as_ref()
+        .and_then(|pkg| read_package_json_field(pkg, "/version"))
+        .or_else(|| read_version_from_installation(cli_path_ref));
+    installed_version
+        .as_deref()
+        .and_then(fallback_openclaw_node_requirement)
+        .map(str::to_string)
+}
+
+fn standalone_bundled_node_bin(cli_path: &str) -> Option<PathBuf> {
+    let dir = std::path::Path::new(cli_path).parent()?;
+    #[cfg(target_os = "windows")]
+    let node_bin = dir.join("node.exe");
+    #[cfg(not(target_os = "windows"))]
+    let node_bin = dir.join("node");
+    node_bin.is_file().then_some(node_bin)
+}
+
+fn node_version_from_bin(node_bin: &std::path::Path) -> Option<String> {
+    let mut cmd = crate::utils::background_command(node_bin);
+    cmd.arg("--version");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let output = cmd.output().ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn populate_node_detection_result(
+    result: &mut serde_json::Map<String, Value>,
+    version: String,
+    path: String,
+    detected_from: String,
+) {
+    let required_version = openclaw_node_requirement();
+    let compatible = required_version
+        .as_deref()
+        .map(|req| node_version_satisfies_requirement(&version, req))
+        .unwrap_or(true);
+    result.insert("installed".into(), Value::Bool(true));
+    result.insert("version".into(), Value::String(version));
+    result.insert("path".into(), Value::String(path));
+    result.insert("detectedFrom".into(), Value::String(detected_from));
+    result.insert("compatible".into(), Value::Bool(compatible));
+    result.insert(
+        "requiredVersion".into(),
+        required_version.map(Value::String).unwrap_or(Value::Null),
+    );
+}
+
+pub(crate) fn ensure_node_runtime_compatible() -> Result<(), String> {
+    let node = check_node()?;
+    let installed = node
+        .get("installed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !installed {
+        return Err("Node.js 未安装或未检测到，请先安装 Node.js 后重新检测".into());
+    }
+    let compatible = node
+        .get("compatible")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if compatible {
+        return Ok(());
+    }
+    let version = node
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let requirement = node
+        .get("requiredVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("当前 OpenClaw 要求的版本");
+    let path = node.get("path").and_then(Value::as_str).unwrap_or("");
+    Err(format!(
+        "Node.js 版本过低：当前检测到 {version}，当前 OpenClaw 要求 {requirement}。请升级 Node.js 后重新检测。检测路径：{path}"
+    ))
+}
+
+fn ensure_target_node_runtime_compatible_for_npm(version: &str) -> Result<(), String> {
+    let Some(requirement) = fallback_openclaw_node_requirement(version) else {
+        return Ok(());
+    };
+    let enhanced = super::enhanced_path();
+    let node_path = find_node_path(&enhanced).ok_or_else(|| {
+        format!(
+            "无法通过 npm 安装 OpenClaw {version}：未检测到系统 Node.js。目标版本要求 {requirement}，请先安装兼容版本，或选择自带 Node.js 的 standalone 安装。"
+        )
+    })?;
+    let current = node_version_from_bin(std::path::Path::new(&node_path))
+        .ok_or_else(|| format!("无法读取系统 Node.js 版本：{node_path}"))?;
+    if !node_version_satisfies_requirement(&current, requirement) {
+        return Err(format!(
+            "无法通过 npm 安装 OpenClaw {version}：当前 Node.js {current}，目标版本要求 {requirement}。请先升级 Node.js，或选择自带 Node.js 的 standalone 安装。"
+        ));
+    }
+    Ok(())
+}
+
 /// 提取基础版本号（去掉 -zh.x / -nightly.xxx 等后缀，只保留主版本数字部分）
 /// "2026.3.13-zh.1" → "2026.3.13", "2026.3.13" → "2026.3.13"
 fn base_version(v: &str) -> String {
@@ -148,20 +402,36 @@ fn base_version(v: &str) -> String {
     base.to_string()
 }
 
+fn has_version_suffix(v: &str) -> bool {
+    v.contains('-')
+}
+
 /// 判断 CLI 报告的版本是否与推荐版匹配（考虑汉化版 -zh.x 后缀差异）
 fn versions_match(cli_version: &str, recommended: &str) -> bool {
     if cli_version == recommended {
         return true;
     }
     // CLI 报告 "2026.3.13"，推荐版 "2026.3.13-zh.1" → 基础版本相同即视为匹配
-    base_version(cli_version) == base_version(recommended)
+    if base_version(cli_version) != base_version(recommended) {
+        return false;
+    }
+    if has_version_suffix(cli_version) {
+        return false;
+    }
+    true
 }
 
 /// 判断推荐版是否真的比当前版本更新（忽略 -zh.x 后缀）
 fn recommended_is_newer(recommended: &str, current: &str) -> bool {
     let r = parse_version(&base_version(recommended));
     let c = parse_version(&base_version(current));
-    r > c
+    if r != c {
+        return r > c;
+    }
+    if has_version_suffix(recommended) && has_version_suffix(current) {
+        return parse_version(recommended) > parse_version(current);
+    }
+    false
 }
 
 fn load_version_policy() -> VersionPolicy {
@@ -223,8 +493,54 @@ fn standalone_archive_ext() -> &'static str {
     }
 }
 
+// 生产路径仅 Windows（zip 解压）调用；Unix 走 tar。test 门控保留跨平台单元测试
+#[cfg(any(target_os = "windows", test))]
+fn promote_nested_standalone_dir(
+    install_dir: &std::path::Path,
+    node_bin: &str,
+) -> Result<(), String> {
+    let nested = install_dir.join("openclaw");
+    if !(nested.exists() && nested.join(node_bin).exists()) {
+        return Ok(());
+    }
+
+    for entry in std::fs::read_dir(&nested)
+        .map_err(|e| format!("读取目录 {} 失败: {e}", nested.display()))?
+    {
+        let entry = entry.map_err(|e| format!("读取目录项失败: {e}"))?;
+        let dest = install_dir.join(entry.file_name());
+        if dest.exists() {
+            let meta = std::fs::metadata(&dest)
+                .map_err(|e| format!("读取旧文件 {} 失败: {e}", dest.display()))?;
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&dest)
+                    .map_err(|e| format!("删除旧目录 {} 失败: {e}", dest.display()))?;
+            } else {
+                std::fs::remove_file(&dest)
+                    .map_err(|e| format!("删除旧文件 {} 失败: {e}", dest.display()))?;
+            }
+        }
+        std::fs::rename(entry.path(), &dest)
+            .map_err(|e| format!("移动 {} 失败: {e}", dest.display()))?;
+    }
+    std::fs::remove_dir_all(&nested)
+        .map_err(|e| format!("删除临时目录 {} 失败: {e}", nested.display()))?;
+    Ok(())
+}
+
 /// standalone 安装目录
 pub(crate) fn standalone_install_dir() -> Option<PathBuf> {
+    standalone_install_dir_impl(crate::commands::portable::portable_context())
+}
+
+/// 实际逻辑拆出以便单测（portable context 是进程级 OnceLock，测试中无法控制）
+fn standalone_install_dir_impl(
+    portable: Option<&crate::commands::portable::PortableContext>,
+) -> Option<PathBuf> {
+    // 便携模式：standalone 安装/升级一律落 U 盘 engines/openclaw，不碰本机目录
+    if let Some(ctx) = portable {
+        return Some(ctx.engines_openclaw_dir.clone());
+    }
     #[cfg(target_os = "windows")]
     {
         // Inno Setup PrivilegesRequired=lowest 默认安装到 %LOCALAPPDATA%\Programs
@@ -294,7 +610,7 @@ fn configure_git_https_rules() -> usize {
         GIT_HTTPS_REWRITES.iter().map(|(t, _)| *t).collect();
     for target in &targets {
         let key = format!("url.{target}.insteadOf");
-        let mut unset = Command::new(&git);
+        let mut unset = crate::utils::background_command(&git);
         unset.args(["config", "--global", "--unset-all", &key]);
         #[cfg(target_os = "windows")]
         unset.creation_flags(0x08000000);
@@ -304,7 +620,7 @@ fn configure_git_https_rules() -> usize {
     let mut success = 0;
     for (target, from) in GIT_HTTPS_REWRITES {
         let key = format!("url.{target}.insteadOf");
-        let mut cmd = Command::new(&git);
+        let mut cmd = crate::utils::background_command(&git);
         cmd.args(["config", "--global", "--add", &key, from]);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000);
@@ -374,7 +690,7 @@ fn npm_command() -> Command {
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let mut cmd = Command::new("cmd");
+        let mut cmd = crate::utils::background_command("cmd");
         cmd.args(["/c", "npm", "--registry", &registry]);
         cmd.env("PATH", super::enhanced_path());
         crate::commands::apply_proxy_env(&mut cmd);
@@ -536,7 +852,7 @@ fn pre_install_cleanup() {
     {
         // 杀死所有运行 openclaw gateway 的 node.exe 进程（通过命令行匹配）
         // 使用 PowerShell Get-CimInstance（兼容 Windows 11，wmic 已废弃）（10s 超时）
-        if let Ok(child) = Command::new("powershell")
+        if let Ok(child) = crate::utils::background_command("powershell")
             .args(["-NoProfile", "-Command",
                 "Get-CimInstance Win32_Process -Filter \"CommandLine like '%openclaw%gateway%'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId"])
             .stdout(std::process::Stdio::piped())
@@ -547,7 +863,7 @@ fn pre_install_cleanup() {
                 let text = String::from_utf8_lossy(&output.stdout);
                 for line in text.lines() {
                     if let Ok(_pid) = line.trim().parse::<u32>() {
-                        let _ = Command::new("taskkill").args(["/F", "/PID", line.trim()]).output();
+                        let _ = crate::utils::background_command("taskkill").args(["/F", "/PID", line.trim()]).output();
                     }
                 }
             }
@@ -564,7 +880,7 @@ fn pre_install_cleanup() {
                     "Get-Process -Name node -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.ToLower().Contains('{}') }} | Select-Object -ExpandProperty Id",
                     dir_lower
                 );
-                if let Ok(child) = Command::new("powershell")
+                if let Ok(child) = crate::utils::background_command("powershell")
                     .args(["-NoProfile", "-Command", &ps_script])
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
@@ -574,7 +890,7 @@ fn pre_install_cleanup() {
                         let text = String::from_utf8_lossy(&output.stdout);
                         for line in text.lines() {
                             if let Ok(_pid) = line.trim().parse::<u32>() {
-                                let _ = Command::new("taskkill")
+                                let _ = crate::utils::background_command("taskkill")
                                     .args(["/F", "/PID", line.trim()])
                                     .output();
                             }
@@ -689,9 +1005,14 @@ pub fn read_openclaw_config() -> Result<Value, String> {
         }
     };
 
-    // 自动清理 UI 专属字段，防止污染配置导致 CLI 启动失败
+    // 自动清理 UI 专属字段和当前内核已经退役的字段，防止严格 schema 阻断启动。
+    let before_cleanup = config.clone();
     if has_ui_fields(&config) {
         config = strip_ui_fields(config);
+    }
+    config =
+        strip_retired_openclaw_fields(config, installed_openclaw_version_from_files().as_deref());
+    if config != before_cleanup {
         // 静默写回清理后的配置
         let bak = super::openclaw_dir().join("openclaw.json.bak");
         let _ = fs::copy(&path, &bak);
@@ -798,6 +1119,302 @@ pub fn save_openclaw_json(config: &Value) -> Result<(), String> {
     write_openclaw_config(config.clone())
 }
 
+fn validate_openclaw_model_candidate(config: &Value) -> Result<(), String> {
+    let Some(models) = config.get("models") else {
+        return Ok(());
+    };
+    let models = models
+        .as_object()
+        .ok_or_else(|| "OpenClaw models 必须是对象".to_string())?;
+    let Some(providers) = models.get("providers") else {
+        return Ok(());
+    };
+    let providers = providers
+        .as_object()
+        .ok_or_else(|| "OpenClaw models.providers 必须是对象".to_string())?;
+    for (provider_id, provider) in providers {
+        let provider = provider
+            .as_object()
+            .ok_or_else(|| format!("模型服务商 {provider_id} 配置必须是对象"))?;
+        if let Some(api) = provider.get("api") {
+            let api = api
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| format!("模型服务商 {provider_id} 的 api 必须是非空字符串"))?;
+            if api == "openai-codex-responses" {
+                return Err(format!(
+                    "模型服务商 {provider_id} 使用了已移除的 api；请改用 openai-chatgpt-responses"
+                ));
+            }
+        }
+        if let Some(base_url) = provider.get("baseUrl") {
+            let base_url = base_url
+                .as_str()
+                .ok_or_else(|| format!("模型服务商 {provider_id} 的 baseUrl 必须是字符串"))?;
+            if !(base_url.is_empty()
+                || base_url.starts_with("https://")
+                || base_url.starts_with("http://"))
+            {
+                return Err(format!(
+                    "模型服务商 {provider_id} 的 baseUrl 必须使用 http 或 https"
+                ));
+            }
+        }
+        let Some(entries) = provider.get("models") else {
+            continue;
+        };
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| format!("模型服务商 {provider_id} 的 models 必须是数组"))?;
+        for (index, model) in entries.iter().enumerate() {
+            let model = model.as_object().ok_or_else(|| {
+                format!(
+                    "模型服务商 {provider_id} 的第 {} 个模型必须是对象",
+                    index + 1
+                )
+            })?;
+            for key in ["id", "name"] {
+                if model
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                {
+                    return Err(format!(
+                        "模型服务商 {provider_id} 的第 {} 个模型缺少 {key}",
+                        index + 1
+                    ));
+                }
+            }
+            if model.get("api").and_then(Value::as_str) == Some("openai-codex-responses") {
+                return Err(format!(
+                    "模型服务商 {provider_id} 的模型 {} 使用了已移除的 api",
+                    model.get("id").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            for key in ["contextWindow", "contextTokens", "maxTokens"] {
+                if let Some(value) = model.get(key) {
+                    let valid = value.as_u64().is_some_and(|number| number > 0);
+                    if !valid {
+                        return Err(format!(
+                            "模型服务商 {provider_id} 的模型 {} 字段 {key} 必须是正整数",
+                            model.get("id").and_then(Value::as_str).unwrap_or("")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_verified_json_with_backup(path: &Path, value: &Value) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "配置路径缺少父目录".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    #[cfg(unix)]
+    let existing_metadata = fs::metadata(path).ok().map(|metadata| {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.mode() & 0o777, metadata.uid(), metadata.gid())
+    });
+    let content = serde_json::to_string_pretty(value).map_err(|e| format!("序列化失败: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(&content).map_err(|e| format!("候选配置校验失败: {e}"))?;
+    if &parsed != value {
+        return Err("候选配置序列化后内容不一致".into());
+    }
+
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(
+        ".openclaw.json.{}.{suffix}.tmp",
+        std::process::id()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("创建候选配置失败: {e}"))?;
+    if let Err(error) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入候选配置失败: {error}"));
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let desired_mode = existing_metadata.map(|(mode, _, _)| mode).unwrap_or(0o600);
+        if let Some((_, uid, gid)) = existing_metadata {
+            let tmp_metadata = fs::metadata(&tmp).map_err(|error| {
+                let _ = fs::remove_file(&tmp);
+                format!("读取候选配置元数据失败: {error}")
+            })?;
+            if tmp_metadata.uid() != uid || tmp_metadata.gid() != gid {
+                if let Err(error) = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid)) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("保留候选配置所有者失败: {error}"));
+                }
+            }
+        }
+        if let Err(error) = fs::set_permissions(&tmp, fs::Permissions::from_mode(desired_mode)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("设置候选配置权限失败: {error}"));
+        }
+    }
+
+    let backup = path.with_extension("json.bak");
+    let had_existing = path.exists();
+    if had_existing {
+        fs::copy(path, &backup).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("备份当前配置失败: {e}")
+        })?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backup)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("同步当前配置备份失败: {e}")
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("设置配置备份权限失败: {e}")
+            })?;
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let replace_result = fs::rename(&tmp, path);
+
+    #[cfg(target_os = "windows")]
+    let replace_result = {
+        let swap = parent.join(format!(
+            ".openclaw.json.{}.{suffix}.old",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&swap);
+        if had_existing {
+            fs::rename(path, &swap).and_then(|_| {
+                fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = fs::rename(&swap, path);
+                })
+            })
+        } else {
+            fs::rename(&tmp, path)
+        }
+        .map(|_| {
+            let _ = fs::remove_file(&swap);
+        })
+    };
+
+    if let Err(error) = replace_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换 OpenClaw 配置失败，原配置已保留: {error}"));
+    }
+
+    let readback = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    if readback.as_ref() != Some(value) {
+        if had_existing && backup.exists() {
+            let _ = fs::copy(&backup, path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+        return Err("OpenClaw 配置写入后回读不一致，已恢复原配置".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let desired_mode = existing_metadata.map(|(mode, _, _)| mode).unwrap_or(0o600);
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(desired_mode));
+    }
+    Ok(())
+}
+
+fn model_env_values_for_config(config: &Value) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    if let Some(env) = config.get("env").and_then(|v| v.as_object()) {
+        for (key, value) in env {
+            if !is_valid_env_key(key) {
+                continue;
+            }
+            if let Some(s) = value.as_str() {
+                values.insert(key.clone(), s.to_string());
+            } else if value.is_number() || value.is_boolean() {
+                values.insert(key.clone(), value.to_string());
+            }
+        }
+    }
+    let env_path = super::openclaw_dir().join(".env");
+    if let Ok(content) = fs::read_to_string(env_path) {
+        for line in content.lines() {
+            if let Some((key, value)) = parse_dotenv_line(line) {
+                values.entry(key).or_insert(value);
+            }
+        }
+    }
+    values
+}
+
+fn validate_model_provider_env_refs(
+    config: &Value,
+    previous_config: Option<&Value>,
+) -> Result<(), String> {
+    let values = model_env_values_for_config(config);
+    let Some(providers) = config
+        .get("models")
+        .and_then(|v| v.get("providers"))
+        .and_then(|v| v.as_object())
+    else {
+        return Ok(());
+    };
+
+    for (provider_name, provider) in providers {
+        let Some(api_key) = provider.get("apiKey").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let previous_api_key = previous_config
+            .and_then(|config| config.get("models"))
+            .and_then(|models| models.get("providers"))
+            .and_then(|providers| providers.get(provider_name))
+            .and_then(|provider| provider.get("apiKey"))
+            .and_then(Value::as_str);
+        if previous_api_key == Some(api_key) {
+            continue;
+        }
+        let Some(env_key) = model_api_key_env_ref(api_key)? else {
+            continue;
+        };
+        let configured = values
+            .get(&env_key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let process_env = std::env::var(&env_key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if !configured && !process_env {
+            return Err(format!(
+                "模型服务商 \"{provider_name}\" 的 API Key 引用了缺失的环境变量 \"{env_key}\"。请先在 OpenClaw env、~/.openclaw/.env 或当前进程环境中补齐，或删除该服务商后再保存。"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// 供其他模块复用：触发 Gateway 重载
 pub async fn do_reload_gateway(app: &tauri::AppHandle) -> Result<String, String> {
     reload_gateway_internal(Some(app)).await
@@ -805,6 +1422,17 @@ pub async fn do_reload_gateway(app: &tauri::AppHandle) -> Result<String, String>
 
 #[tauri::command]
 pub fn write_openclaw_config(config: Value) -> Result<(), String> {
+    save_openclaw_json_if_unchanged(config, None, |_| Ok(()))
+}
+
+/// 带归属检查的局部配置修改；与普通配置保存共用读、合并和写入锁。
+pub(super) fn save_openclaw_json_if_unchanged(
+    config: Value,
+    expected: Option<(&str, Option<&Value>)>,
+    prepare_registries: impl FnOnce(&Value) -> Result<(), String>,
+) -> Result<(), String> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITES.lock().map_err(|_| "OpenClaw 配置锁不可用")?;
     let path = super::openclaw_dir().join("openclaw.json");
 
     // Issue #127 修复：先读取现有配置，合并后写入
@@ -812,37 +1440,54 @@ pub fn write_openclaw_config(config: Value) -> Result<(), String> {
     // 即使这些字段不在前端传入的配置对象中
     let existing_config = fs::read_to_string(&path)
         .ok()
-        .and_then(|c| serde_json::from_str::<Value>(&c).ok());
+        .and_then(|c| parse_json_relaxed(&c));
 
-    // 备份
-    let bak = super::openclaw_dir().join("openclaw.json.bak");
-    let _ = fs::copy(&path, &bak);
+    if let Some((pointer, expected)) = expected {
+        if (path.exists() && existing_config.is_none())
+            || existing_config
+                .as_ref()
+                .and_then(|config| config.pointer(pointer))
+                != expected
+        {
+            return Err("official_provider_conflict".into());
+        }
+    }
 
     // 合并配置：现有配置 + 新配置
     // 策略：遍历现有配置，保留所有非 UI 字段
     // 然后将新配置的值覆盖到合并结果中
-    let merged = if let Some(existing) = existing_config {
-        merge_configs_preserving_fields(&existing, &config)
+    let merged = if let Some(existing) = existing_config.as_ref() {
+        merge_configs_preserving_fields(existing, &config)
     } else {
         config.clone()
     };
 
     // 清理 UI 专属字段，避免 CLI schema 校验失败
-    let cleaned = strip_ui_fields(merged);
+    let cleaned = strip_retired_openclaw_fields(
+        strip_ui_fields(merged),
+        installed_openclaw_version_from_files().as_deref(),
+    );
+    validate_model_provider_env_refs(&cleaned, existing_config.as_ref())?;
+    validate_openclaw_model_candidate(&cleaned)?;
 
-    // 写入
-    let json = serde_json::to_string_pretty(&cleaned).map_err(|e| format!("序列化失败: {e}"))?;
-    fs::write(&path, &json).map_err(|e| format!("写入失败: {e}"))?;
+    prepare_registries(&cleaned)?;
+    // 候选文件写入、备份、替换并回读验证。失败时保持或恢复最后有效配置。
+    write_verified_json_with_backup(&path, &cleaned)?;
 
     // 同步 provider 配置到所有 agent 的 models.json（运行时注册表）
-    sync_providers_to_agent_models(&config);
+    // 必须使用与磁盘一致的 merged+strip 结果，而非前端原始 payload：
+    // 否则 partial 写入时 merge 保留了其它 provider，但 sync 按 payload 会把
+    // agents/*/agent/models.json 里多出的 provider 整棵删掉，造成与 openclaw.json 不一致。
+    if expected.is_none() {
+        sync_providers_to_agent_models(&cleaned);
+    }
 
     Ok(())
 }
 
 const CALIBRATION_RESET_INHERIT_KEYS: &[&str] = &[
-    "agents", "auth", "bindings", "browser", "channels", "commands", "env", "hooks", "models",
-    "plugins", "session", "skills", "wizard",
+    "agents", "auth", "bindings", "browser", "channels", "commands", "env", "hooks", "memory",
+    "models", "plugins", "secrets", "security", "session", "skills", "tui", "wizard",
 ];
 
 fn calibration_required_origins() -> Vec<String> {
@@ -859,7 +1504,9 @@ fn calibration_required_origins() -> Vec<String> {
 }
 
 fn calibration_last_touched_version() -> String {
-    recommended_version_for("chinese").unwrap_or_else(|| "2026.1.1".to_string())
+    installed_openclaw_version_from_files()
+        .or_else(|| recommended_version_for("chinese"))
+        .unwrap_or_else(|| "2026.1.1".to_string())
 }
 
 fn calibration_default_workspace() -> String {
@@ -885,7 +1532,8 @@ fn decode_json_bytes(raw: &[u8]) -> String {
     }
 }
 
-fn parse_json_relaxed(content: &str) -> Option<Value> {
+pub(super) fn parse_json_relaxed(content: &str) -> Option<Value> {
+    let content = content.trim_start_matches('\u{feff}');
     serde_json::from_str(content)
         .ok()
         .or_else(|| serde_json::from_str(&fix_common_json_errors(content)).ok())
@@ -932,6 +1580,11 @@ fn calibration_richness_score(config: &Value) -> usize {
         .and_then(|v| v.as_array())
         .map(|v| !v.is_empty())
         .unwrap_or(false)
+        || config
+            .pointer("/agents/entries")
+            .and_then(|v| v.as_object())
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
     {
         score += 3;
     }
@@ -994,12 +1647,13 @@ fn select_calibration_source(current: Option<Value>, backup: Option<Value>) -> (
     match (current, backup) {
         (Some(current), Some(backup)) => {
             let current_score = calibration_richness_score(&current);
-            let backup_score = calibration_richness_score(&backup);
-            if backup_score > current_score {
-                ("backup".into(), backup)
-            } else {
-                ("current".into(), current)
+            if current_score == 0 {
+                let backup_score = calibration_richness_score(&backup);
+                if backup_score > 0 {
+                    return ("backup".into(), backup);
+                }
             }
+            ("current".into(), current)
         }
         (Some(current), None) => ("current".into(), current),
         (None, Some(backup)) => ("backup".into(), backup),
@@ -1008,26 +1662,57 @@ fn select_calibration_source(current: Option<Value>, backup: Option<Value>) -> (
 }
 
 fn build_calibration_baseline() -> Value {
+    let use_entries = installed_openclaw_supports_agent_entries();
+    let agents = if use_entries {
+        json!({
+            "defaults": {
+                "workspace": calibration_default_workspace(),
+                "systemAgent": { "agentId": "main" },
+            },
+            "entries": { "main": {} },
+        })
+    } else {
+        json!({
+            "defaults": { "workspace": calibration_default_workspace() },
+            "list": [],
+        })
+    };
+    let commands = if use_entries {
+        json!({
+            "native": "auto",
+            "nativeSkills": "auto",
+            "restart": true,
+        })
+    } else {
+        json!({
+            "native": "auto",
+            "nativeSkills": "auto",
+            "ownerDisplay": "raw",
+            "restart": true,
+        })
+    };
+    let control_ui = if use_entries {
+        json!({
+            "enabled": true,
+            "allowedOrigins": calibration_required_origins(),
+        })
+    } else {
+        json!({
+            "enabled": true,
+            "allowedOrigins": calibration_required_origins(),
+            "allowInsecureAuth": true,
+        })
+    };
     json!({
         "$schema": "https://openclaw.ai/schema/config.json",
         "meta": {
             "lastTouchedVersion": calibration_last_touched_version(),
         },
         "models": { "providers": {} },
-        "agents": {
-            "defaults": {
-                "workspace": calibration_default_workspace(),
-            },
-            "list": [],
-        },
+        "agents": agents,
         "bindings": [],
         "channels": {},
-        "commands": {
-            "native": "auto",
-            "nativeSkills": "auto",
-            "ownerDisplay": "raw",
-            "restart": true,
-        },
+        "commands": commands,
         "plugins": {},
         "session": { "dmScope": "per-channel-peer" },
         "skills": { "entries": {} },
@@ -1043,11 +1728,7 @@ fn build_calibration_baseline() -> Value {
                 "mode": "token",
                 "token": generate_calibration_token(),
             },
-            "controlUi": {
-                "enabled": true,
-                "allowedOrigins": calibration_required_origins(),
-                "allowInsecureAuth": true,
-            },
+            "controlUi": control_ui,
         },
     })
 }
@@ -1065,15 +1746,13 @@ fn apply_reset_inheritance(mut config: Value, seed: &Value) -> (Value, Vec<Strin
         }
     }
 
-    if let Some(web) = seed.pointer("/tools/web").cloned() {
-        let tools = root.entry("tools").or_insert_with(|| json!({}));
-        if !tools.is_object() {
-            *tools = json!({});
-        }
-        if let Some(tools_obj) = tools.as_object_mut() {
-            tools_obj.insert("web".into(), web);
-            inherited.push("tools.web".into());
-        }
+    if let Some(seed_tools) = seed.get("tools") {
+        let baseline_tools = root.get("tools").cloned().unwrap_or_else(|| json!({}));
+        root.insert(
+            "tools".into(),
+            merge_configs_preserving_fields(&baseline_tools, seed_tools),
+        );
+        inherited.push("tools".into());
     }
 
     (config, inherited)
@@ -1083,6 +1762,7 @@ fn normalize_calibrated_config(mut config: Value) -> Value {
     let required_origins = calibration_required_origins();
     let last_touched_version = calibration_last_touched_version();
     let default_workspace = calibration_default_workspace();
+    let installed_supports_entries = installed_openclaw_supports_agent_entries();
 
     let Some(root) = config.as_object_mut() else {
         return build_calibration_baseline();
@@ -1124,6 +1804,10 @@ fn normalize_calibrated_config(mut config: Value) -> Value {
         *agents = json!({});
     }
     if let Some(agents_obj) = agents.as_object_mut() {
+        let had_roster = agents_obj.get("entries").is_some_and(Value::is_object)
+            || agents_obj.get("list").is_some_and(Value::is_array);
+        let use_entries = agents_obj.get("entries").is_some_and(Value::is_object)
+            || (!agents_obj.get("list").is_some_and(Value::is_array) && installed_supports_entries);
         let defaults = agents_obj.entry("defaults").or_insert_with(|| json!({}));
         if !defaults.is_object() {
             *defaults = json!({});
@@ -1137,10 +1821,26 @@ fn normalize_calibrated_config(mut config: Value) -> Value {
             {
                 defaults_obj.insert("workspace".into(), Value::String(default_workspace));
             }
+            if use_entries && !had_roster && !defaults_obj.contains_key("systemAgent") {
+                defaults_obj.insert("systemAgent".into(), json!({ "agentId": "main" }));
+            }
         }
-        let list = agents_obj.entry("list").or_insert_with(|| json!([]));
-        if !list.is_array() {
-            *list = json!([]);
+        if use_entries {
+            agents_obj.remove("list");
+            let entries = agents_obj.entry("entries").or_insert_with(|| json!({}));
+            if !entries.is_object() {
+                *entries = json!({});
+            }
+            if let Some(entries_obj) = entries.as_object_mut() {
+                if !entries_obj.values().any(Value::is_object) {
+                    entries_obj.insert("main".into(), json!({}));
+                }
+            }
+        } else {
+            let list = agents_obj.entry("list").or_insert_with(|| json!([]));
+            if !list.is_array() {
+                *list = json!([]);
+            }
         }
     }
 
@@ -1256,7 +1956,11 @@ fn normalize_calibrated_config(mut config: Value) -> Value {
             }
             control_ui_obj.insert("allowedOrigins".into(), json!(merged));
             control_ui_obj.insert("enabled".into(), Value::Bool(true));
-            control_ui_obj.insert("allowInsecureAuth".into(), Value::Bool(true));
+            if installed_supports_entries {
+                control_ui_obj.remove("allowInsecureAuth");
+            } else {
+                control_ui_obj.insert("allowInsecureAuth".into(), Value::Bool(true));
+            }
         }
     }
 
@@ -1339,12 +2043,17 @@ pub fn calibrate_openclaw_config(mode: String) -> Result<Value, String> {
 ///
 /// Issue #127: 修复配置合并时丢失 browser.* 等合法字段的问题
 ///
-/// 策略：对所有顶级 Object 类型字段做浅合并（新值覆盖旧值，旧值中新配置没有的字段保留）。
+/// 策略：对 Object 类型字段递归合并（新值覆盖旧值，旧值中新配置没有的字段保留）。
+/// 数组与标量显式替换，避免把模型列表、Agent 列表等顺序集合错误拼接。
 /// 这样用户通过 CLI / 手动编辑添加的自定义子字段不会被前端的部分配置所覆盖掉。
 ///
 /// 清理的字段：
 /// - UI 专属字段（通过 strip_ui_fields 处理）
 fn merge_configs_preserving_fields(existing: &Value, new: &Value) -> Value {
+    merge_configs_preserving_fields_at(existing, new, "")
+}
+
+fn merge_configs_preserving_fields_at(existing: &Value, new: &Value, path: &str) -> Value {
     use serde_json::Value;
 
     match (existing, new) {
@@ -1352,18 +2061,31 @@ fn merge_configs_preserving_fields(existing: &Value, new: &Value) -> Value {
             let mut merged = existing_obj.clone();
 
             for (key, new_value) in new_obj {
+                // models.providers.<id> = null 是显式删除墓碑；省略键仍表示保留。
+                if path == "models.providers" && new_value.is_null() {
+                    merged.remove(key);
+                    continue;
+                }
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
                 if let Some(existing_value) = existing_obj.get(key) {
                     if let (Value::Object(existing_sub), Value::Object(new_sub)) =
                         (existing_value, new_value)
                     {
-                        // 两边都是对象：浅合并（新值覆盖，旧值保留未覆盖的 key）
-                        let mut sub_merged = existing_sub.clone();
-                        for (sub_key, sub_value) in new_sub {
-                            sub_merged.insert(sub_key.clone(), sub_value.clone());
-                        }
-                        merged.insert(key.clone(), Value::Object(sub_merged));
+                        // 两边都是对象：递归合并（新值覆盖，旧值保留未覆盖的 key）
+                        merged.insert(
+                            key.clone(),
+                            merge_configs_preserving_fields_at(
+                                &Value::Object(existing_sub.clone()),
+                                &Value::Object(new_sub.clone()),
+                                &child_path,
+                            ),
+                        );
                     } else {
-                        // 类型不同或不是对象，直接使用新值
+                        // 类型不同、数组或标量，直接使用新值
                         merged.insert(key.clone(), new_value.clone());
                     }
                 } else {
@@ -1512,7 +2234,7 @@ pub fn validate_openclaw_config() -> Result<Value, String> {
         if obj.contains_key("agents") {
             if let Some(agents) = obj.get("agents") {
                 if let Some(agents_obj) = agents.as_object() {
-                    // 检查 agents 子字段（上游 schema 只定义 agents.list）
+                    // 检查 Agent 子字段；7.x 使用 list，8.1+ 使用 entries。
                     if agents_obj.contains_key("profiles") {
                         warnings.push(
                             "发现 agents.profiles 字段，上游 schema 未定义此字段，ClawPanel 会自动清理"
@@ -1527,6 +2249,18 @@ pub fn validate_openclaw_config() -> Result<Value, String> {
                                     if KNOWN_UI_FIELDS.contains(&key.as_str()) {
                                         ui_fields_found
                                             .push(format!("agents.list[{}].{}", idx, key));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(Value::Object(entries)) = agents_obj.get("entries") {
+                        for (agent_id, agent) in entries {
+                            if let Some(agent_obj) = agent.as_object() {
+                                for key in agent_obj.keys() {
+                                    if KNOWN_UI_FIELDS.contains(&key.as_str()) {
+                                        ui_fields_found
+                                            .push(format!("agents.entries.{}.{}", agent_id, key));
                                     }
                                 }
                             }
@@ -1734,14 +2468,6 @@ fn has_ui_fields(val: &Value) -> bool {
             }
         }
         if obj
-            .get("auth")
-            .and_then(|v| v.as_object())
-            .map(|auth| auth.contains_key("profiles"))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        if obj
             .get("agents")
             .and_then(|v| v.as_object())
             .map(|agents| agents.contains_key("profiles"))
@@ -1784,7 +2510,8 @@ fn has_ui_fields(val: &Value) -> bool {
 ///
 /// 保留的合法配置字段（不清理）：
 /// - `browser.*` - OpenClaw browser profiles 配置（如 browser.profiles）
-/// - `agents.list` - OpenClaw agent list 配置
+/// - `agents.list` - OpenClaw 7.x agent list 配置
+/// - `agents.entries` - OpenClaw 2026.8.1+ keyed agent 配置
 /// - 其他 OpenClaw schema 定义的字段
 ///
 /// 清理的 UI 专属字段：
@@ -1793,7 +2520,7 @@ fn has_ui_fields(val: &Value) -> bool {
 fn strip_ui_fields(mut val: Value) -> Value {
     if let Some(obj) = val.as_object_mut() {
         // 清理根层级 ClawPanel 内部字段（version info 等）
-        // 注意：保留 browser.* 和 agents.list，这些是 OpenClaw 合法的配置字段
+        // 注意：保留 browser.* 以及 Agent 注册表，这些是 OpenClaw 合法配置字段
         for key in &[
             "current",
             "latest",
@@ -1810,11 +2537,6 @@ fn strip_ui_fields(mut val: Value) -> Value {
         ] {
             obj.remove(*key);
         }
-        if let Some(auth_val) = obj.get_mut("auth") {
-            if let Some(auth_obj) = auth_val.as_object_mut() {
-                auth_obj.remove("profiles");
-            }
-        }
         // 处理 models.providers.xxx.models 结构
         if let Some(models_val) = obj.get_mut("models") {
             if let Some(models_obj) = models_val.as_object_mut() {
@@ -1822,9 +2544,31 @@ fn strip_ui_fields(mut val: Value) -> Value {
                     if let Some(providers_obj) = providers_val.as_object_mut() {
                         for (_provider_name, provider_val) in providers_obj.iter_mut() {
                             if let Some(provider_obj) = provider_val.as_object_mut() {
+                                if let Some(api) = provider_obj.get("api").and_then(Value::as_str) {
+                                    provider_obj.insert(
+                                        "api".into(),
+                                        Value::String(normalize_model_api_type(api)),
+                                    );
+                                }
                                 if let Some(Value::Array(arr)) = provider_obj.get_mut("models") {
                                     for model in arr.iter_mut() {
+                                        if let Some(id) = model
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|id| !id.is_empty())
+                                            .map(str::to_string)
+                                        {
+                                            *model = json!({ "id": id, "name": id });
+                                        }
                                         if let Some(mobj) = model.as_object_mut() {
+                                            if let Some(api) =
+                                                mobj.get("api").and_then(Value::as_str)
+                                            {
+                                                mobj.insert(
+                                                    "api".into(),
+                                                    Value::String(normalize_model_api_type(api)),
+                                                );
+                                            }
                                             mobj.remove("lastTestAt");
                                             mobj.remove("latency");
                                             mobj.remove("testStatus");
@@ -1848,7 +2592,7 @@ fn strip_ui_fields(mut val: Value) -> Value {
                 }
             }
         }
-        // 递归处理 agents 数组中的元素（保留 agents.list 等合法字段）
+        // 递归处理 Agent 注册表元素（同时支持 7.x list 与 8.1+ entries）
         if let Some(agents_val) = obj.get_mut("agents") {
             if let Some(agents_obj) = agents_val.as_object_mut() {
                 agents_obj.remove("profiles");
@@ -1864,8 +2608,43 @@ fn strip_ui_fields(mut val: Value) -> Value {
                         }
                     }
                 }
+                if let Some(Value::Object(entries)) = agents_obj.get_mut("entries") {
+                    for agent in entries.values_mut() {
+                        if let Some(agent_obj) = agent.as_object_mut() {
+                            // canonical entries 的 id 来自键名，内嵌 id 会被 8.1 严格 schema 拒绝。
+                            agent_obj.remove("id");
+                            agent_obj.remove("current");
+                            agent_obj.remove("latest");
+                            agent_obj.remove("update_available");
+                        }
+                    }
+                }
+                // 在递归 merge 后清理退役标记，保留不同 surface 与旧迁移语义。
+                super::agent::normalize_entries_ownership(agents_obj);
             }
         }
+    }
+    val
+}
+
+fn strip_retired_openclaw_fields(mut val: Value, installed_version: Option<&str>) -> Value {
+    if !installed_version
+        .map(supports_agent_entries_version)
+        .unwrap_or(false)
+    {
+        return val;
+    }
+    if let Some(commands) = val.get_mut("commands").and_then(Value::as_object_mut) {
+        commands.remove("ownerDisplay");
+        commands.remove("ownerDisplaySecret");
+    }
+    if let Some(control_ui) = val
+        .get_mut("gateway")
+        .and_then(Value::as_object_mut)
+        .and_then(|gateway| gateway.get_mut("controlUi"))
+        .and_then(Value::as_object_mut)
+    {
+        control_ui.remove("allowInsecureAuth");
     }
     val
 }
@@ -2015,7 +2794,9 @@ async fn get_local_version() -> Option<String> {
         // 2. standalone 目录
         for sa_dir in all_standalone_dirs() {
             if sa_dir.join("openclaw").exists() || sa_dir.join("VERSION").exists() {
-                return Some("unknown".to_string());
+                if let Some(ver) = read_version_from_installation(&sa_dir.join("openclaw")) {
+                    return Some(ver);
+                }
             }
         }
         // 3. symlink -> package.json
@@ -2037,12 +2818,27 @@ async fn get_local_version() -> Option<String> {
         }
     }
 
+    let mut status_cmd = crate::utils::openclaw_command_async();
+    status_cmd.args(["status", "--json"]);
+    if let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), status_cmd.output()).await
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(ver) = crate::commands::skills::extract_json_pub(&stdout)
+                .and_then(|v| v.get("runtimeVersion")?.as_str().map(String::from))
+            {
+                return Some(ver);
+            }
+        }
+    }
+
     // 所有平台通用 fallback: CLI 输出
     // Windows: 先确认 openclaw 不是第三方程序（如 CherryStudio）
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        if let Ok(o) = std::process::Command::new("where")
+        if let Ok(o) = crate::utils::background_command("where")
             .arg("openclaw")
             .creation_flags(0x08000000)
             .output()
@@ -2105,6 +2901,57 @@ fn detect_source_from_cmd_shim(cmd_path: &std::path::Path) -> Option<String> {
     None
 }
 
+fn detect_standalone_source_from_dir(dir: &std::path::Path) -> Option<String> {
+    let version_file = dir.join("VERSION");
+    if let Ok(content) = std::fs::read_to_string(&version_file) {
+        let mut edition = String::new();
+        let mut package = String::new();
+        for line in content.lines() {
+            if let Some(value) = line.strip_prefix("edition=") {
+                edition = value.trim().to_ascii_lowercase();
+            } else if let Some(value) = line.strip_prefix("package=") {
+                package = value.trim().to_ascii_lowercase();
+            }
+        }
+        if package.contains("openclaw-zh") || package.contains("@qingchencloud") {
+            return Some("chinese".into());
+        }
+        if package == "openclaw" {
+            return Some("official".into());
+        }
+        if matches!(edition.as_str(), "zh" | "zh-cn" | "chinese" | "cn") {
+            return Some("chinese".into());
+        }
+        if matches!(edition.as_str(), "en" | "official") {
+            return Some("official".into());
+        }
+    }
+    if dir
+        .join("node_modules")
+        .join("@qingchencloud")
+        .join("openclaw-zh")
+        .join("package.json")
+        .exists()
+    {
+        return Some("chinese".into());
+    }
+    if dir
+        .join("node_modules")
+        .join("openclaw")
+        .join("package.json")
+        .exists()
+    {
+        return Some("official".into());
+    }
+    None
+}
+
+fn detect_standalone_source_from_cli_path(cli_path: &std::path::Path) -> Option<String> {
+    cli_path
+        .parent()
+        .and_then(detect_standalone_source_from_dir)
+}
+
 /// 检测当前安装的是官方版还是汉化版
 /// macOS: 优先检查 symlink 指向的实际路径
 /// Windows: 读取 .cmd shim 内容判断实际关联的包
@@ -2118,7 +2965,11 @@ fn detect_installed_source() -> String {
                 .ok()
                 .unwrap_or_else(|| PathBuf::from(&cli_path));
             let source = crate::utils::classify_cli_source(&resolved.to_string_lossy());
-            if source == "npm-zh" || source == "standalone" {
+            if source == "standalone" || source == "portable" {
+                return detect_standalone_source_from_cli_path(&resolved)
+                    .unwrap_or_else(|| "chinese".into());
+            }
+            if source == "npm-zh" {
                 return "chinese".into();
             }
             if source == "npm-official" || source == "npm-global" {
@@ -2136,7 +2987,8 @@ fn detect_installed_source() -> String {
         }
         for sa_dir in all_standalone_dirs() {
             if sa_dir.join("openclaw").exists() || sa_dir.join("VERSION").exists() {
-                return "chinese".into();
+                return detect_standalone_source_from_dir(&sa_dir)
+                    .unwrap_or_else(|| "chinese".into());
             }
         }
         "unknown".into()
@@ -2151,7 +3003,11 @@ fn detect_installed_source() -> String {
         if let Some(cli_path) = crate::utils::resolve_openclaw_cli_path() {
             let source = crate::utils::classify_cli_source(&cli_path);
             // 路径本身能确定的情况（standalone 目录、npm-zh 路径含 openclaw-zh）
-            if source == "npm-zh" || source == "standalone" {
+            if source == "standalone" || source == "portable" {
+                return detect_standalone_source_from_cli_path(std::path::Path::new(&cli_path))
+                    .unwrap_or_else(|| "chinese".into());
+            }
+            if source == "npm-zh" {
                 return "chinese".into();
             }
             // npm-official / npm-global / unknown: 路径不含包名，读 .cmd 内容判断
@@ -2167,6 +3023,12 @@ fn detect_installed_source() -> String {
                 return s;
             }
         }
+        for sa_dir in all_standalone_dirs() {
+            if sa_dir.join("openclaw.cmd").exists() || sa_dir.join("VERSION").exists() {
+                return detect_standalone_source_from_dir(&sa_dir)
+                    .unwrap_or_else(|| "chinese".into());
+            }
+        }
         // 确实无法判断
         "unknown".into()
     }
@@ -2179,7 +3041,11 @@ fn detect_installed_source() -> String {
                 .ok()
                 .unwrap_or_else(|| PathBuf::from(&cli_path));
             let source = crate::utils::classify_cli_source(&resolved.to_string_lossy());
-            if source == "npm-zh" || source == "standalone" {
+            if source == "standalone" || source == "portable" {
+                return detect_standalone_source_from_cli_path(&resolved)
+                    .unwrap_or_else(|| "chinese".into());
+            }
+            if source == "npm-zh" {
                 return "chinese".into();
             }
             if source == "npm-official" || source == "npm-global" {
@@ -2202,7 +3068,8 @@ fn detect_installed_source() -> String {
         // 3. standalone 目录检测
         for sa_dir in all_standalone_dirs() {
             if sa_dir.join("openclaw").exists() || sa_dir.join("VERSION").exists() {
-                return "chinese".into();
+                return detect_standalone_source_from_dir(&sa_dir)
+                    .unwrap_or_else(|| "chinese".into());
             }
         }
         // 4. npm list 兜底
@@ -2216,6 +3083,52 @@ fn detect_installed_source() -> String {
         }
         "unknown".into()
     }
+}
+
+fn detect_active_cli_install_mode() -> &'static str {
+    let Some(cli_path) = crate::utils::resolve_openclaw_cli_path() else {
+        return "unknown";
+    };
+    let resolved = std::fs::canonicalize(&cli_path)
+        .ok()
+        .unwrap_or_else(|| PathBuf::from(&cli_path));
+    let source = crate::utils::classify_cli_source(&resolved.to_string_lossy());
+    if source == "portable" {
+        "portable"
+    } else if source == "standalone" {
+        "standalone"
+    } else if source == "npm-zh" || source == "npm-official" || source == "npm-global" {
+        "npm"
+    } else {
+        "unknown"
+    }
+}
+
+/// auto 模式下 standalone 安装失败后是否允许降级到 npm 全局安装。
+/// 便携模式一律禁止（npm -g 会写宿主机，违背便携原则）；
+/// 当前已是 standalone / portable 模式的安装也禁止（避免静默切换安装方式）。
+fn should_fallback_standalone_to_npm(
+    current_install_mode: &str,
+    method: &str,
+    portable_mode: bool,
+) -> bool {
+    if portable_mode {
+        return false;
+    }
+    method == "auto" && current_install_mode != "standalone" && current_install_mode != "portable"
+}
+
+fn standalone_install_version(
+    requested_version: Option<&str>,
+    recommended_version: Option<&str>,
+    _method: &str,
+    _portable_mode: bool,
+) -> String {
+    if let Some(version) = requested_version {
+        return version.to_string();
+    }
+
+    recommended_version.unwrap_or("latest").to_string()
 }
 
 #[tauri::command]
@@ -2332,6 +3245,10 @@ fn scan_all_installations(
         if crate::utils::is_rejected_cli_path(&path.to_string_lossy()) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        if !crate::utils::is_windows_launchable_openclaw_path(&path) {
+            return;
+        }
         let identity = scan_cli_identity(&path);
         if seen.contains(&identity) {
             return;
@@ -2374,29 +3291,50 @@ fn scan_all_installations(
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            try_add(
-                std::path::PathBuf::from(&appdata)
-                    .join("npm")
-                    .join("openclaw.cmd"),
-            );
-            try_add(
-                std::path::PathBuf::from(&appdata)
-                    .join("npm")
-                    .join("openclaw"),
-            );
+            let appdata_npm = std::path::PathBuf::from(&appdata).join("npm");
+            try_add(appdata_npm.join("openclaw.cmd"));
+            try_add(appdata_npm.join("openclaw.exe"));
+            try_add(appdata_npm.join("openclaw.bat"));
+            try_add(appdata_npm.join("openclaw.js"));
         }
         if let Some(prefix) = super::windows_npm_global_prefix() {
             let prefix_path = std::path::PathBuf::from(prefix);
             try_add(prefix_path.join("openclaw.cmd"));
             try_add(prefix_path.join("openclaw.exe"));
-            try_add(prefix_path.join("openclaw"));
+            try_add(prefix_path.join("openclaw.bat"));
+            try_add(prefix_path.join("openclaw.js"));
         }
         if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+            let localappdata_path = std::path::PathBuf::from(&localappdata);
             try_add(
-                std::path::PathBuf::from(&localappdata)
+                localappdata_path
+                    .join("Programs")
+                    .join("OpenClaw")
+                    .join("openclaw.exe"),
+            );
+            try_add(localappdata_path.join("OpenClaw").join("openclaw.cmd"));
+            try_add(localappdata_path.join("OpenClaw").join("openclaw.exe"));
+            try_add(
+                localappdata_path
                     .join("Programs")
                     .join("nodejs")
                     .join("openclaw.cmd"),
+            );
+            try_add(
+                localappdata_path
+                    .join("Programs")
+                    .join("nodejs")
+                    .join("openclaw.exe"),
+            );
+            try_add(
+                localappdata_path
+                    .join("Programs")
+                    .join("nodejs")
+                    .join("node_modules")
+                    .join("@qingchencloud")
+                    .join("openclaw-zh")
+                    .join("bin")
+                    .join("openclaw.js"),
             );
         }
         if let Ok(program_files) = std::env::var("ProgramFiles") {
@@ -2435,7 +3373,7 @@ fn scan_all_installations(
                 drive
             )));
         }
-        let mut where_cmd = Command::new("where");
+        let mut where_cmd = crate::utils::background_command("where");
         where_cmd.arg("openclaw");
         where_cmd.creation_flags(0x08000000);
         if let Ok(output) = where_cmd.output() {
@@ -2503,6 +3441,15 @@ fn scan_all_installations(
         #[cfg(target_os = "windows")]
         {
             try_add(base.join("openclaw.cmd"));
+            try_add(base.join("openclaw.exe"));
+            try_add(base.join("openclaw"));
+            try_add(
+                base.join("node_modules")
+                    .join("@qingchencloud")
+                    .join("openclaw-zh")
+                    .join("bin")
+                    .join("openclaw.js"),
+            );
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -2534,18 +3481,34 @@ pub(crate) fn resolve_openclaw_cli_input_path(
         {
             candidates.push(input.join("openclaw.cmd"));
             candidates.push(input.join("openclaw.exe"));
-            candidates.push(input.join("openclaw"));
+            candidates.push(input.join("openclaw.bat"));
+            candidates.push(input.join("openclaw.js"));
         }
         #[cfg(not(target_os = "windows"))]
         {
             candidates.push(input.join("openclaw"));
         }
     } else {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(resolved) = crate::utils::canonicalize_windows_openclaw_cli_path(&input) {
+                return Some(resolved);
+            }
+        }
         candidates.push(input);
     }
 
     candidates.into_iter().find(|candidate| {
-        candidate.exists() && !crate::utils::is_rejected_cli_path(&candidate.to_string_lossy())
+        candidate.exists() && !crate::utils::is_rejected_cli_path(&candidate.to_string_lossy()) && {
+            #[cfg(target_os = "windows")]
+            {
+                crate::utils::is_windows_launchable_openclaw_path(candidate)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                true
+            }
+        }
     })
 }
 
@@ -2591,11 +3554,15 @@ pub fn check_openclaw_at_path(cli_path: String) -> Result<Value, String> {
 }
 
 fn find_git_path() -> Option<String> {
+    // #Compat-4: 必须把子进程 PATH 替换成 enhanced_path，否则继承的是 Tauri 启动时快照，
+    // 用户新装的 git 不在快照里，`where git` / `which git` 就找不到。对齐 find_node_path 的做法。
+    let enhanced = super::enhanced_path();
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("where");
+        let mut cmd = crate::utils::background_command("where");
         cmd.arg("git");
         cmd.creation_flags(0x08000000);
+        cmd.env("PATH", &enhanced);
         if let Ok(output) = cmd.output() {
             if output.status.success() {
                 if let Some(first_line) = String::from_utf8_lossy(&output.stdout).lines().next() {
@@ -2610,7 +3577,10 @@ fn find_git_path() -> Option<String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(output) = Command::new("which").arg("git").output() {
+        let mut cmd = Command::new("which");
+        cmd.arg("git");
+        cmd.env("PATH", &enhanced);
+        if let Ok(output) = cmd.output() {
             if output.status.success() {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !path.is_empty() && std::path::Path::new(&path).exists() {
@@ -2638,10 +3608,21 @@ fn read_version_from_installation(cli_path: &std::path::Path) -> Option<String> 
                 }
             }
         }
+        // CLI 本体位于包目录中时（如 npm 全局安装：nvm、Homebrew 等），
+        // 直接读取同目录的 package.json（即该包自身的版本文件）
+        let own_pkg = dir.join("package.json");
+        if let Ok(content) = std::fs::read_to_string(&own_pkg) {
+            if let Some(ver) = serde_json::from_str::<serde_json::Value>(&content)
+                .ok()
+                .and_then(|v| v.get("version")?.as_str().map(String::from))
+            {
+                return Some(ver);
+            }
+        }
         // 根据 CLI 路径判断来源，决定 package.json 检查顺序
         // 避免残留的另一来源包被优先读取
         let cli_source = crate::utils::classify_cli_source(&cli_path.to_string_lossy());
-        let pkg_names: &[&str] = if cli_source == "npm-zh" || cli_source == "standalone" {
+        let pkg_names: &[&str] = if cli_source_prefers_zh_package(&cli_source) {
             &["@qingchencloud/openclaw-zh", "openclaw"]
         } else {
             &["openclaw", "@qingchencloud/openclaw-zh"]
@@ -2848,7 +3829,7 @@ fn npm_global_modules_dir() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         // 尝试 npm config get prefix
-        if let Ok(output) = Command::new("npm")
+        if let Ok(output) = crate::utils::background_command("npm")
             .args(["config", "get", "prefix"])
             .output()
         {
@@ -2884,7 +3865,7 @@ fn npm_global_bin_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(output) = Command::new("npm")
+        if let Ok(output) = crate::utils::background_command("npm")
             .args(["config", "get", "prefix"])
             .output()
         {
@@ -2897,6 +3878,195 @@ fn npm_global_bin_dir() -> Option<PathBuf> {
     }
 }
 
+fn npm_openclaw_cli_path() -> Option<PathBuf> {
+    let bin_dir = npm_global_bin_dir()?;
+    #[cfg(target_os = "windows")]
+    {
+        for name in [
+            "openclaw.cmd",
+            "openclaw.exe",
+            "openclaw.bat",
+            "openclaw.js",
+        ] {
+            let candidate = bin_dir.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        Some(bin_dir.join("openclaw.cmd"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(bin_dir.join("openclaw"))
+    }
+}
+
+fn standalone_work_dir(install_dir: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let name = install_dir
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("openclaw");
+    install_dir
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!("{name}.{suffix}"))
+}
+
+fn verify_standalone_install(
+    staging_dir: &std::path::Path,
+    remote_version: &str,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    let openclaw_bin = staging_dir.join("openclaw.cmd");
+    #[cfg(not(target_os = "windows"))]
+    let openclaw_bin = staging_dir.join("openclaw");
+
+    if !openclaw_bin.exists() {
+        return Err("standalone 解压后未找到 openclaw 可执行文件".into());
+    }
+    let verified_version = read_version_from_installation(&openclaw_bin)
+        .ok_or_else(|| "standalone 安装后无法读取目标 CLI 版本".to_string())?;
+    if !versions_match(&verified_version, remote_version) {
+        return Err(format!(
+            "standalone 安装校验失败：目标 CLI 版本为 {verified_version}，清单版本为 {remote_version}"
+        ));
+    }
+    verify_standalone_runtime_dependencies(staging_dir)?;
+    Ok(verified_version)
+}
+
+fn verify_standalone_runtime_dependencies(staging_dir: &std::path::Path) -> Result<(), String> {
+    let package_dir = [
+        staging_dir
+            .join("node_modules")
+            .join("@qingchencloud")
+            .join("openclaw-zh"),
+        staging_dir.join("node_modules").join("openclaw"),
+    ]
+    .into_iter()
+    .find(|dir| dir.join("package.json").exists())
+    .ok_or_else(|| "standalone 解压后未找到 OpenClaw 主包".to_string())?;
+
+    let package_json_path = package_dir.join("package.json");
+    let package_json: Value = serde_json::from_slice(
+        &std::fs::read(&package_json_path)
+            .map_err(|e| format!("standalone 主包 package.json 无法读取: {e}"))?,
+    )
+    .map_err(|e| format!("standalone 主包 package.json 无法解析: {e}"))?;
+
+    let mut missing = package_json
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(dependency, _)| {
+            let dependency_path = dependency
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .fold(PathBuf::new(), |path, part| path.join(part));
+            let nested = package_dir
+                .join("node_modules")
+                .join(&dependency_path)
+                .join("package.json");
+            let hoisted = staging_dir
+                .join("node_modules")
+                .join(&dependency_path)
+                .join("package.json");
+            (!nested.exists() && !hoisted.exists()).then(|| dependency.to_string())
+        })
+        .collect::<Vec<_>>();
+    missing.sort();
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "standalone 安装校验失败：缺少运行时依赖：{}",
+            missing.join(", ")
+        ))
+    }
+}
+
+fn verify_installed_openclaw_runtime_dependencies(
+    cli_path: &std::path::Path,
+) -> Result<(), String> {
+    let package_json_path = find_openclaw_package_json(cli_path)
+        .ok_or_else(|| "OpenClaw 安装校验失败：未找到主包 package.json".to_string())?;
+    let package_dir = package_json_path
+        .parent()
+        .ok_or_else(|| "OpenClaw 安装校验失败：主包路径无效".to_string())?;
+    let package_json: Value = serde_json::from_slice(
+        &std::fs::read(&package_json_path)
+            .map_err(|e| format!("OpenClaw 安装校验失败：主包 package.json 无法读取：{e}"))?,
+    )
+    .map_err(|e| format!("OpenClaw 安装校验失败：主包 package.json 无法解析：{e}"))?;
+
+    let mut dependency_roots = vec![package_dir.join("node_modules")];
+    for ancestor in package_dir.ancestors() {
+        if ancestor
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("node_modules"))
+        {
+            dependency_roots.push(ancestor.to_path_buf());
+        }
+    }
+
+    let mut missing = package_json
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(dependency, _)| {
+            let dependency_path = dependency
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .fold(PathBuf::new(), |path, part| path.join(part));
+            (!dependency_roots
+                .iter()
+                .any(|root| root.join(&dependency_path).join("package.json").exists()))
+            .then(|| dependency.to_string())
+        })
+        .collect::<Vec<_>>();
+    missing.sort();
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "OpenClaw 安装校验失败：缺少运行时依赖：{}",
+            missing.join(", ")
+        ))
+    }
+}
+
+fn replace_standalone_install(
+    staging_dir: &std::path::Path,
+    install_dir: &std::path::Path,
+    backup_dir: &std::path::Path,
+) -> Result<(), String> {
+    if backup_dir.exists() {
+        std::fs::remove_dir_all(backup_dir).map_err(|e| format!("清理旧升级备份失败: {e}"))?;
+    }
+    let old_install_moved = if install_dir.exists() {
+        std::fs::rename(install_dir, backup_dir)
+            .map_err(|e| format!("备份当前 standalone 安装失败: {e}"))?;
+        true
+    } else {
+        false
+    };
+
+    if let Err(error) = std::fs::rename(staging_dir, install_dir) {
+        if old_install_moved && !install_dir.exists() && backup_dir.exists() {
+            let _ = std::fs::rename(backup_dir, install_dir);
+        }
+        return Err(format!("激活新 standalone 安装失败，已恢复原版本: {error}"));
+    }
+    if old_install_moved {
+        std::fs::remove_dir_all(backup_dir).map_err(|e| format!("清理升级备份失败: {e}"))?;
+    }
+    Ok(())
+}
+
 /// 尝试从 standalone 独立安装包安装 OpenClaw（自带 Node.js，零依赖）
 /// 动态查询 latest.json 获取最新版本，下载对应平台的归档并解压
 /// 成功返回 Ok(版本号)，失败返回 Err(原因) 供 caller 降级到 R2/npm
@@ -2905,6 +4075,7 @@ async fn try_standalone_install(
     version: &str,
     override_base_url: Option<&str>,
 ) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
     let source_label = if override_base_url.is_some() {
         "GitHub"
     } else {
@@ -2922,64 +4093,78 @@ async fn try_standalone_install(
         return Err("当前平台不支持 standalone 安装包".into());
     }
     let install_dir = standalone_install_dir().ok_or("无法确定 standalone 安装目录")?;
+    if crate::commands::portable::portable_context().is_some() {
+        let _ = app.emit(
+            "upgrade-log",
+            format!("便携模式：将安装到 U 盘 {}", install_dir.display()),
+        );
+    }
 
-    // 1. 动态查询最新版本
+    // 1. GitHub 固定版本直接解析；只有 latest 或 CDN 路径需要清单。
     let _ = app.emit(
         "upgrade-log",
         "\u{1F4E6} 尝试 standalone 独立安装包（汉化版专属，自带 Node.js 运行时，无需 npm）",
     );
-    let _ = app.emit("upgrade-log", "查询最新版本...");
-    let manifest_url = format!("{base_url}/latest.json");
     let client = crate::commands::build_http_client(std::time::Duration::from_secs(10), None)
         .map_err(|e| format!("HTTP 客户端创建失败: {e}"))?;
-    let manifest_resp = client
-        .get(&manifest_url)
-        .send()
-        .await
-        .map_err(|e| format!("standalone 清单获取失败: {e}"))?;
-    if !manifest_resp.status().is_success() {
-        return Err(format!(
-            "standalone 清单不可用 (HTTP {})",
-            manifest_resp.status()
-        ));
-    }
-    let manifest: Value = manifest_resp
-        .json()
-        .await
-        .map_err(|e| format!("standalone 清单解析失败: {e}"))?;
+    let (remote_version, manifest_base_url, archive_prefix): (String, Option<String>, &str) =
+        if override_base_url.is_some() && version != "latest" {
+            (version.to_string(), None, "openclaw-zh")
+        } else {
+            let _ = app.emit("upgrade-log", "查询最新版本...");
+            let manifest_url = format!("{base_url}/latest.json");
+            let manifest_resp = client
+                .get(&manifest_url)
+                .send()
+                .await
+                .map_err(|e| format!("standalone 清单获取失败: {e}"))?;
+            if !manifest_resp.status().is_success() {
+                return Err(format!(
+                    "standalone 清单不可用 (HTTP {})",
+                    manifest_resp.status()
+                ));
+            }
+            let manifest: Value = manifest_resp
+                .json()
+                .await
+                .map_err(|e| format!("standalone 清单解析失败: {e}"))?;
+            let edition_obj = manifest.get("editions").and_then(|e| e.get("zh"));
+            if let Some(ed) = edition_obj {
+                let ver = ed
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .ok_or("standalone 清单 editions.zh 缺少 version 字段")?;
+                let bu = ed
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                (ver.to_string(), bu, "openclaw-zh")
+            } else {
+                let ver = manifest
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .ok_or("standalone 清单缺少 version 字段")?;
+                let bu = manifest
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                (ver.to_string(), bu, "openclaw")
+            }
+        };
 
-    // 兼容两种 latest.json 格式：
-    // 新格式（CI 生成）: { "editions": { "zh": { "version": "...", "base_url": "..." } } }
-    // 旧格式（兼容）:   { "version": "...", "base_url": "..." }
-    let edition_obj = manifest.get("editions").and_then(|e| e.get("zh"));
-    let (remote_version, manifest_base_url, archive_prefix) = if let Some(ed) = edition_obj {
-        let ver = ed
-            .get("version")
-            .and_then(|v| v.as_str())
-            .ok_or("standalone 清单 editions.zh 缺少 version 字段")?;
-        let bu = ed.get("base_url").and_then(|v| v.as_str());
-        (ver, bu, "openclaw-zh")
-    } else {
-        let ver = manifest
-            .get("version")
-            .and_then(|v| v.as_str())
-            .ok_or("standalone 清单缺少 version 字段")?;
-        let bu = manifest.get("base_url").and_then(|v| v.as_str());
-        (ver, bu, "openclaw")
-    };
-
-    // 版本匹配检查
-    if version != "latest" && !versions_match(remote_version, version) {
+    if version != "latest" && !versions_match(&remote_version, version) {
         return Err(format!(
             "standalone 版本 {remote_version} 与请求版本 {version} 不匹配"
         ));
     }
 
     let default_base = format!("{base_url}/{remote_version}");
-    let remote_base = if let Some(ovr) = override_base_url {
-        ovr
+    let remote_base = if let Some(override_url) = override_base_url {
+        override_url.replace("{version}", &remote_version)
+    } else if let Some(manifest_url) = manifest_base_url {
+        manifest_url
     } else {
-        manifest_base_url.unwrap_or(&default_base)
+        default_base
     };
 
     // 2. 构造下载 URL
@@ -3014,13 +4199,14 @@ async fn try_standalone_install(
     };
     let _ = app.emit("upgrade-log", format!("下载中 ({size_mb})..."));
 
-    {
+    let actual_sha = {
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::File::create(&archive_path)
             .await
             .map_err(|e| format!("创建临时文件失败: {e}"))?;
         let mut stream = dl_resp.bytes_stream();
+        let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut last_progress: u32 = 15;
         while let Some(chunk) = stream.next().await {
@@ -3028,6 +4214,7 @@ async fn try_standalone_install(
             file.write_all(&chunk)
                 .await
                 .map_err(|e| format!("写入失败: {e}"))?;
+            hasher.update(&chunk);
             downloaded += chunk.len() as u64;
             if total_bytes > 0 {
                 let pct = 15 + ((downloaded as f64 / total_bytes as f64) * 55.0) as u32;
@@ -3050,16 +4237,53 @@ async fn try_standalone_install(
         file.flush()
             .await
             .map_err(|e| format!("刷新文件失败: {e}"))?;
-    }
+        format!("{:x}", hasher.finalize())
+    };
 
-    let _ = app.emit("upgrade-log", "下载完成，解压安装中...");
+    let _ = app.emit("upgrade-log", "下载完成，正在校验 SHA-256...");
+    let checksum_url = format!("{download_url}.sha256");
+    let checksum_resp = dl_client
+        .get(&checksum_url)
+        .send()
+        .await
+        .map_err(|e| format!("standalone 校验文件下载失败: {e}"))?;
+    if !checksum_resp.status().is_success() {
+        return Err(format!(
+            "standalone 校验文件不可用 (HTTP {})",
+            checksum_resp.status()
+        ));
+    }
+    let checksum_text = checksum_resp
+        .text()
+        .await
+        .map_err(|e| format!("standalone 校验文件读取失败: {e}"))?;
+    let expected_sha = checksum_text
+        .split_whitespace()
+        .find(|value| value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .ok_or("standalone 校验文件格式无效")?;
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "standalone SHA-256 校验失败：expected={expected_sha}, actual={actual_sha}"
+        ));
+    }
+    let _ = app.emit("upgrade-log", "SHA-256 校验通过，解压安装中...");
     let _ = app.emit("upgrade-progress", 72);
 
-    // 4. 清理旧安装 & 创建目录
-    if install_dir.exists() {
-        let _ = std::fs::remove_dir_all(&install_dir);
+    // 4. 解压到同盘 staging，验证通过后再原子切换。
+    let staging_dir = standalone_work_dir(&install_dir, "staging");
+    let backup_dir = standalone_work_dir(&install_dir, "backup");
+    if !install_dir.exists() && backup_dir.exists() {
+        std::fs::rename(&backup_dir, &install_dir)
+            .map_err(|e| format!("恢复上次 standalone 升级备份失败: {e}"))?;
     }
-    std::fs::create_dir_all(&install_dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(&staging_dir).map_err(|e| format!("清理 staging 目录失败: {e}"))?;
+    }
+    if backup_dir.exists() {
+        std::fs::remove_dir_all(&backup_dir).map_err(|e| format!("清理旧升级备份失败: {e}"))?;
+    }
+    std::fs::create_dir_all(&staging_dir).map_err(|e| format!("创建 staging 目录失败: {e}"))?;
 
     // 5. 解压
     #[cfg(target_os = "windows")]
@@ -3070,20 +4294,10 @@ async fn try_standalone_install(
         let mut zip_archive =
             zip::ZipArchive::new(archive_file).map_err(|e| format!("ZIP 解析失败: {e}"))?;
         zip_archive
-            .extract(&install_dir)
+            .extract(&staging_dir)
             .map_err(|e| format!("ZIP 解压失败: {e}"))?;
         // 归档内可能有 openclaw/ 子目录，需要提升一层
-        let nested = install_dir.join("openclaw");
-        if nested.exists() && nested.join("node.exe").exists() {
-            for entry in std::fs::read_dir(&nested)
-                .map_err(|e| format!("读取目录失败: {e}"))?
-                .flatten()
-            {
-                let dest = install_dir.join(entry.file_name());
-                let _ = std::fs::rename(entry.path(), &dest);
-            }
-            let _ = std::fs::remove_dir_all(&nested);
-        }
+        promote_nested_standalone_dir(&staging_dir, "node.exe")?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -3093,7 +4307,7 @@ async fn try_standalone_install(
                 "-xzf",
                 &archive_path.to_string_lossy(),
                 "-C",
-                &install_dir.to_string_lossy(),
+                &staging_dir.to_string_lossy(),
                 "--strip-components=1",
             ])
             .status()
@@ -3107,19 +4321,35 @@ async fn try_standalone_install(
     let _ = std::fs::remove_file(&archive_path);
     let _ = app.emit("upgrade-progress", 85);
 
-    // 6. 验证安装
+    // 6. 验证 staging 并切换
+    let verified_version = verify_standalone_install(&staging_dir, &remote_version)?;
+    replace_standalone_install(&staging_dir, &install_dir, &backup_dir)?;
+
     #[cfg(target_os = "windows")]
     let openclaw_bin = install_dir.join("openclaw.cmd");
     #[cfg(not(target_os = "windows"))]
     let openclaw_bin = install_dir.join("openclaw");
 
-    if !openclaw_bin.exists() {
-        return Err("standalone 解压后未找到 openclaw 可执行文件".into());
-    }
+    let _ = app.emit(
+        "upgrade-log",
+        format!(
+            "目标 CLI 验证通过: {} ({verified_version})",
+            openclaw_bin.display()
+        ),
+    );
 
-    // 7. 添加到 PATH（Windows 用户 PATH，Unix 创建 symlink）
+    // 7. 添加到 PATH（Windows 用户 PATH，Unix 创建 symlink）。
+    // 便携模式跳过：不写用户 PATH / 不建系统 symlink，避免在宿主机留下痕迹；
+    // 后续 bind_openclaw_cli_path 绑定的是 U 盘 clawpanel.json，解析链可直接命中
+    let portable_mode = crate::commands::portable::portable_context().is_some();
+    if portable_mode {
+        let _ = app.emit(
+            "upgrade-log",
+            "便携模式：跳过写入用户 PATH / 系统 symlink，仅绑定 U 盘内 CLI",
+        );
+    }
     #[cfg(target_os = "windows")]
-    {
+    if !portable_mode {
         let install_str = install_dir.to_string_lossy().to_string();
         // 检查是否已在 PATH 中
         let current_path = std::env::var("PATH").unwrap_or_default();
@@ -3128,7 +4358,7 @@ async fn try_standalone_install(
             .any(|p| p.eq_ignore_ascii_case(&install_str))
         {
             // 写入用户 PATH（注册表）
-            let _ = Command::new("powershell")
+            let _ = crate::utils::background_command("powershell")
                 .args([
                     "-NoProfile",
                     "-Command",
@@ -3152,7 +4382,7 @@ async fn try_standalone_install(
         }
     }
     #[cfg(not(target_os = "windows"))]
-    {
+    if !portable_mode {
         // Unix: 创建 /usr/local/bin/openclaw symlink 或 ~/bin/openclaw
         let link_targets = [
             PathBuf::from("/usr/local/bin/openclaw"),
@@ -3191,10 +4421,19 @@ async fn try_standalone_install(
         format!("安装目录: {}", install_dir.display()),
     );
 
-    // 刷新 CLI 检测缓存
-    crate::commands::service::invalidate_cli_detection_cache();
+    match bind_openclaw_cli_path(&openclaw_bin) {
+        Ok(()) => {
+            let _ = app.emit(
+                "upgrade-log",
+                format!("已切换当前 CLI: {}", openclaw_bin.display()),
+            );
+        }
+        Err(err) => {
+            let _ = app.emit("upgrade-log", format!("⚠️ 自动绑定当前 CLI 失败: {err}"));
+        }
+    }
 
-    Ok(remote_version.to_string())
+    Ok(verified_version)
 }
 
 /// 尝试从 R2 CDN 下载预装归档安装 OpenClaw（跳过 npm 依赖解析）
@@ -3399,7 +4638,7 @@ async fn try_r2_install(
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            let status = Command::new("tar")
+            let status = crate::utils::background_command("tar")
                 .args([
                     "-xzf",
                     &archive_path.to_string_lossy(),
@@ -3505,34 +4744,70 @@ async fn upgrade_openclaw_inner(
     let _guardian_pause = GuardianPause::new("upgrade");
 
     let current_source = detect_installed_source();
+    let current_install_mode = detect_active_cli_install_mode();
     let pkg_name = npm_package_name(&source);
     let requested_version = version.clone();
     let recommended_version = recommended_version_for(&source);
+    let portable_mode = crate::commands::portable::portable_context().is_some();
     let ver = requested_version
         .as_deref()
         .or(recommended_version.as_deref())
         .unwrap_or("latest");
+    let standalone_ver = standalone_install_version(
+        requested_version.as_deref(),
+        recommended_version.as_deref(),
+        &method,
+        portable_mode,
+    );
     let pkg = format!("{}@{}", pkg_name, ver);
+    let active_cli_before = crate::utils::resolve_openclaw_cli_path();
+    let current_version_before = get_local_version().await;
+    let installations_before = scan_all_installations(&active_cli_before);
+    let _ = app.emit("upgrade-log", "升级前扫描当前 OpenClaw 安装...");
+    let _ = app.emit(
+        "upgrade-log",
+        format!(
+            "当前使用: {}{}",
+            active_cli_before
+                .as_deref()
+                .unwrap_or("未检测到 openclaw CLI"),
+            current_version_before
+                .as_ref()
+                .map(|v| format!(" ({v})"))
+                .unwrap_or_default()
+        ),
+    );
+    if installations_before.len() > 1 {
+        let _ = app.emit(
+            "upgrade-log",
+            format!(
+                "检测到 {} 个 OpenClaw 安装；升级成功后会切换到新版，旧安装不会自动删除。",
+                installations_before.len()
+            ),
+        );
+    }
 
     // ── standalone 安装（auto / standalone-r2 / standalone-github） ──
     let try_standalone = source != "official"
         && (method == "auto" || method == "standalone-r2" || method == "standalone-github");
 
     if try_standalone {
-        let github_release_base = format!(
-            "https://github.com/qingchencloud/openclaw-standalone/releases/download/v{}",
-            ver
-        );
+        let github_release_base =
+            "https://github.com/qingchencloud/openclaw-standalone/releases/download/v{version}";
 
         if method == "standalone-github" {
             // standalone-github 模式：只走 GitHub
-            match try_standalone_install(&app, ver, Some(&github_release_base)).await {
+            match try_standalone_install(&app, &standalone_ver, Some(github_release_base)).await {
                 Ok(installed_ver) => {
                     let _ = app.emit("upgrade-progress", 100);
                     super::refresh_enhanced_path();
                     crate::commands::service::invalidate_cli_detection_cache();
                     let msg = format!("✅ standalone (GitHub) 安装完成，当前版本: {installed_ver}");
                     let _ = app.emit("upgrade-log", &msg);
+                    let _ = app.emit(
+                        "upgrade-log",
+                        "升级已原子切换；如安装失败会自动恢复原版本。",
+                    );
                     return Ok(msg);
                 }
                 Err(reason) => {
@@ -3541,13 +4816,17 @@ async fn upgrade_openclaw_inner(
             }
         } else {
             // auto / standalone-r2 模式：R2 CDN → GitHub Releases fallback
-            match try_standalone_install(&app, ver, None).await {
+            match try_standalone_install(&app, &standalone_ver, None).await {
                 Ok(installed_ver) => {
                     let _ = app.emit("upgrade-progress", 100);
                     super::refresh_enhanced_path();
                     crate::commands::service::invalidate_cli_detection_cache();
                     let msg = format!("✅ standalone (CDN) 安装完成，当前版本: {installed_ver}");
                     let _ = app.emit("upgrade-log", &msg);
+                    let _ = app.emit(
+                        "upgrade-log",
+                        "升级已原子切换；如安装失败会自动恢复原版本。",
+                    );
                     return Ok(msg);
                 }
                 Err(cdn_reason) => {
@@ -3557,7 +4836,9 @@ async fn upgrade_openclaw_inner(
                     );
                     let _ = app.emit("upgrade-progress", 5);
                     // Fallback: GitHub Releases
-                    match try_standalone_install(&app, ver, Some(&github_release_base)).await {
+                    match try_standalone_install(&app, &standalone_ver, Some(github_release_base))
+                        .await
+                    {
                         Ok(installed_ver) => {
                             let _ = app.emit("upgrade-progress", 100);
                             super::refresh_enhanced_path();
@@ -3566,15 +4847,31 @@ async fn upgrade_openclaw_inner(
                                 "✅ standalone (GitHub) 安装完成，当前版本: {installed_ver}"
                             );
                             let _ = app.emit("upgrade-log", &msg);
+                            let _ = app.emit(
+                                "upgrade-log",
+                                "升级已原子切换；如安装失败会自动恢复原版本。",
+                            );
                             return Ok(msg);
                         }
                         Err(gh_reason) => {
-                            if method == "auto" {
+                            if should_fallback_standalone_to_npm(
+                                current_install_mode,
+                                &method,
+                                portable_mode,
+                            ) {
                                 let _ = app.emit(
                                     "upgrade-log",
                                     format!("standalone 不可用（GitHub: {gh_reason}），降级到 npm 安装..."),
                                 );
                                 let _ = app.emit("upgrade-progress", 5);
+                            } else if method == "auto" && portable_mode {
+                                return Err(format!(
+                                    "当前处于便携模式，已阻止自动降级到 npm 全局安装（npm -g 会写入本机而非 U 盘）。请检查网络后重试独立包安装。standalone 安装失败: CDN={cdn_reason}, GitHub={gh_reason}"
+                                ));
+                            } else if method == "auto" {
+                                return Err(format!(
+                                    "当前 OpenClaw 使用 standalone 独立包模式，已阻止自动降级到 npm 全局安装。请稍后重试独立包升级，或在升级方式中手动选择 npm。standalone 安装失败: CDN={cdn_reason}, GitHub={gh_reason}"
+                                ));
                             } else {
                                 return Err(format!(
                                     "standalone 安装失败: CDN={cdn_reason}, GitHub={gh_reason}"
@@ -3588,6 +4885,8 @@ async fn upgrade_openclaw_inner(
     }
 
     // ── npm install（兜底或用户明确选择） ──
+
+    ensure_target_node_runtime_compatible_for_npm(ver)?;
 
     // 切换源时需要卸载旧包，但为避免安装失败导致 CLI 丢失，
     // 先安装新包，成功后再卸载旧包
@@ -3865,7 +5164,7 @@ async fn upgrade_openclaw_inner(
                         "Get-Process -Name node -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.ToLower().Contains('{}') }} | Select-Object -ExpandProperty Id",
                         dir_lower
                     );
-                    if let Ok(output) = Command::new("powershell")
+                    if let Ok(output) = crate::utils::background_command("powershell")
                         .args(["-NoProfile", "-Command", &ps_script])
                         .output()
                     {
@@ -3874,7 +5173,7 @@ async fn upgrade_openclaw_inner(
                             if let Ok(pid) = line.trim().parse::<u32>() {
                                 let _ =
                                     app.emit("upgrade-log", format!("终止占用进程 PID {pid}..."));
-                                let _ = Command::new("taskkill")
+                                let _ = crate::utils::background_command("taskkill")
                                     .args(["/F", "/PID", &pid.to_string()])
                                     .output();
                             }
@@ -3906,6 +5205,115 @@ async fn upgrade_openclaw_inner(
             }
         }
     }
+
+    if need_uninstall_old {
+        let _ = app.emit(
+            "upgrade-log",
+            "正在修复 npm CLI 入口（避免旧包卸载删除 openclaw.cmd）...",
+        );
+        let mut repair_cmd = npm_command_elevated();
+        repair_cmd.args(["install", "-g", &pkg, "--force", "--registry", registry]);
+        apply_git_install_env(&mut repair_cmd);
+        match repair_cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                let _ = app.emit("upgrade-log", "npm CLI 入口已确认");
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                return Err(format!(
+                    "安装完成但修复 npm CLI 入口失败: {}",
+                    stderr.trim()
+                ));
+            }
+            Err(e) => return Err(format!("安装完成但修复 npm CLI 入口失败: {e}")),
+        }
+    }
+
+    super::refresh_enhanced_path();
+    crate::commands::service::invalidate_cli_detection_cache();
+
+    let mut npm_cli = npm_openclaw_cli_path()
+        .ok_or_else(|| "安装完成但无法确定 npm openclaw CLI 路径".to_string())?;
+    let mut new_ver = read_version_from_installation(&npm_cli)
+        .or_else(|| {
+            crate::utils::resolve_openclaw_cli_path()
+                .and_then(|p| read_version_from_installation(std::path::Path::new(&p)))
+        })
+        .ok_or_else(|| format!("安装完成但无法读取 OpenClaw 版本: {}", npm_cli.display()))?;
+    if ver != "latest" && !versions_match(&new_ver, ver) {
+        return Err(format!(
+            "安装校验失败：目标 CLI 版本为 {new_ver}，期望版本为 {ver}"
+        ));
+    }
+
+    if let Err(runtime_error) = verify_installed_openclaw_runtime_dependencies(&npm_cli) {
+        let used_mirror = registry.contains("npmmirror.com") || registry.contains("taobao.org");
+        if !used_mirror {
+            return Err(runtime_error);
+        }
+
+        let _ = app.emit(
+            "upgrade-log",
+            format!(
+                "镜像源安装完整性校验失败（{runtime_error}），正在切换到 npm 官方源重新安装..."
+            ),
+        );
+        let mut official_retry = npm_command_elevated();
+        official_retry.args([
+            "install",
+            "-g",
+            &pkg,
+            "--force",
+            "--registry",
+            "https://registry.npmjs.org",
+            "--verbose",
+        ]);
+        apply_git_install_env(&mut official_retry);
+        let output = official_retry
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("执行 npm 官方源重装失败: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "npm 官方源重装失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+
+        super::refresh_enhanced_path();
+        crate::commands::service::invalidate_cli_detection_cache();
+        npm_cli = npm_openclaw_cli_path()
+            .ok_or_else(|| "官方源重装完成但无法确定 npm openclaw CLI 路径".to_string())?;
+        new_ver = read_version_from_installation(&npm_cli)
+            .or_else(|| {
+                crate::utils::resolve_openclaw_cli_path()
+                    .and_then(|p| read_version_from_installation(std::path::Path::new(&p)))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "官方源重装完成但无法读取 OpenClaw 版本: {}",
+                    npm_cli.display()
+                )
+            })?;
+        if ver != "latest" && !versions_match(&new_ver, ver) {
+            return Err(format!(
+                "官方源重装校验失败：目标 CLI 版本为 {new_ver}，期望版本为 {ver}"
+            ));
+        }
+        verify_installed_openclaw_runtime_dependencies(&npm_cli)?;
+        let _ = app.emit("upgrade-log", "npm 官方源重装完成");
+    }
+    let _ = app.emit("upgrade-log", "运行依赖完整性校验通过");
+    bind_openclaw_cli_path(&npm_cli)?;
+    let _ = app.emit(
+        "upgrade-log",
+        format!("已切换当前 CLI: {} ({new_ver})", npm_cli.display()),
+    );
 
     // 切换源后重装 Gateway 服务
     if need_uninstall_old {
@@ -3948,7 +5356,14 @@ async fn upgrade_openclaw_inner(
         }
     }
 
-    let new_ver = get_local_version().await.unwrap_or_else(|| "未知".into());
+    // #Compat-4: npm 首次安装场景下，前面 `if need_uninstall_old` 块被跳过，
+    // PATH 缓存和 CLI 检测缓存都是装 openclaw 之前的旧快照。必须在这里统一刷新一次，
+    // 否则前端 `check_installation`/`get_services_status` 拿到的仍是「CLI 未安装」
+    // —— 用户反馈「一键装完日志显示成功，但面板不识别，重启客户端才能用」。
+    // 切换源场景前面已刷过，这里重刷无害（几十 ms 扫描开销可接受）。
+    super::refresh_enhanced_path();
+    crate::commands::service::invalidate_cli_detection_cache();
+
     let msg = format!("✅ 安装完成，当前版本: {new_ver}");
     let _ = app.emit("upgrade-log", &msg);
     Ok(msg)
@@ -4035,7 +5450,7 @@ async fn uninstall_openclaw_inner(
                     "Get-Process -Name node -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.ToLower().Contains('{}') }} | Select-Object -ExpandProperty Id",
                     dir_lower
                 );
-                if let Ok(output) = Command::new("powershell")
+                if let Ok(output) = crate::utils::background_command("powershell")
                     .args(["-NoProfile", "-Command", &ps_script])
                     .output()
                 {
@@ -4043,7 +5458,7 @@ async fn uninstall_openclaw_inner(
                     for line in text.lines() {
                         if let Ok(pid) = line.trim().parse::<u32>() {
                             let _ = app.emit("upgrade-log", format!("终止占用进程 PID {pid}..."));
-                            let _ = Command::new("taskkill")
+                            let _ = crate::utils::background_command("taskkill")
                                 .args(["/F", "/PID", &pid.to_string()])
                                 .output();
                         }
@@ -4149,6 +5564,10 @@ async fn uninstall_openclaw_inner(
     }
 
     let _ = app.emit("upgrade-progress", 100);
+    // #Compat-4: 卸载后刷缓存，否则 is_cli_installed（60s TTL）/ enhanced_path
+    // 仍是旧快照，UI 会在 60 秒内继续显示「CLI 已安装」或 Gateway 还在运行。
+    super::refresh_enhanced_path();
+    crate::commands::service::invalidate_cli_detection_cache();
     let msg = if clean_config {
         "✅ OpenClaw 已完全卸载（包括配置文件）"
     } else {
@@ -4225,11 +5644,34 @@ pub fn check_node() -> Result<Value, String> {
     let mut result = serde_json::Map::new();
     let enhanced = super::enhanced_path();
 
+    // standalone 安装会在 openclaw 启动脚本中优先使用同目录 Node.js。
+    // 这里按实际运行时检测，避免被 PATH 中较旧的系统 Node.js 误判拦截。
+    // 便携模式下 standalone 包装进 U 盘 engines/openclaw（来源归类为 portable），
+    // 同样自带 node.exe，一并识别，避免误报"未安装 Node"
+    if let Some(cli_path) = crate::utils::resolve_openclaw_cli_path() {
+        if matches!(
+            crate::utils::classify_cli_source(&cli_path).as_str(),
+            "standalone" | "portable"
+        ) {
+            if let Some(bundled) = standalone_bundled_node_bin(&cli_path) {
+                if let Some(ver) = node_version_from_bin(&bundled) {
+                    populate_node_detection_result(
+                        &mut result,
+                        ver,
+                        bundled.to_string_lossy().to_string(),
+                        "standalone-bundled".into(),
+                    );
+                    return Ok(Value::Object(result));
+                }
+            }
+        }
+    }
+
     // 尝试通过 which/where 命令找到 node 的实际路径
     let node_path = find_node_path(&enhanced);
 
     if let Some(path) = node_path {
-        let mut cmd = Command::new(&path);
+        let mut cmd = crate::utils::background_command(&path);
         cmd.arg("--version");
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
@@ -4237,16 +5679,15 @@ pub fn check_node() -> Result<Value, String> {
             Ok(o) if o.status.success() => {
                 let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
                 let detected_from = detect_node_source(&path);
-                result.insert("installed".into(), Value::Bool(true));
-                result.insert("version".into(), Value::String(ver));
-                result.insert("path".into(), Value::String(path));
-                result.insert("detectedFrom".into(), Value::String(detected_from));
+                populate_node_detection_result(&mut result, ver, path, detected_from);
             }
             _ => {
                 result.insert("installed".into(), Value::Bool(false));
                 result.insert("version".into(), Value::Null);
                 result.insert("path".into(), Value::Null);
                 result.insert("detectedFrom".into(), Value::Null);
+                result.insert("compatible".into(), Value::Bool(false));
+                result.insert("requiredVersion".into(), Value::Null);
             }
         }
     } else {
@@ -4254,6 +5695,8 @@ pub fn check_node() -> Result<Value, String> {
         result.insert("version".into(), Value::Null);
         result.insert("path".into(), Value::Null);
         result.insert("detectedFrom".into(), Value::Null);
+        result.insert("compatible".into(), Value::Bool(false));
+        result.insert("requiredVersion".into(), Value::Null);
     }
     Ok(Value::Object(result))
 }
@@ -4263,7 +5706,7 @@ fn find_node_path(enhanced_path: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         // Windows: 使用 where 命令
-        let mut cmd = Command::new("where");
+        let mut cmd = crate::utils::background_command("where");
         cmd.arg("node");
         cmd.creation_flags(0x08000000);
         // 设置 PATH 为 enhanced_path，优先查找 node
@@ -4382,23 +5825,37 @@ pub fn check_node_at_path(node_dir: String) -> Result<Value, String> {
     if !node_bin.exists() {
         result.insert("installed".into(), Value::Bool(false));
         result.insert("version".into(), Value::Null);
+        result.insert("compatible".into(), Value::Bool(false));
+        result.insert("requiredVersion".into(), Value::Null);
         return Ok(Value::Object(result));
     }
 
-    let mut cmd = Command::new(&node_bin);
+    let mut cmd = crate::utils::background_command(&node_bin);
     cmd.arg("--version");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000);
     match cmd.output() {
         Ok(o) if o.status.success() => {
             let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let required_version = openclaw_node_requirement();
+            let compatible = required_version
+                .as_deref()
+                .map(|req| node_version_satisfies_requirement(&ver, req))
+                .unwrap_or(true);
             result.insert("installed".into(), Value::Bool(true));
             result.insert("version".into(), Value::String(ver));
             result.insert("path".into(), Value::String(node_dir));
+            result.insert("compatible".into(), Value::Bool(compatible));
+            result.insert(
+                "requiredVersion".into(),
+                required_version.map(Value::String).unwrap_or(Value::Null),
+            );
         }
         _ => {
             result.insert("installed".into(), Value::Bool(false));
             result.insert("version".into(), Value::Null);
+            result.insert("compatible".into(), Value::Bool(false));
+            result.insert("requiredVersion".into(), Value::Null);
         }
     }
     Ok(Value::Object(result))
@@ -4409,6 +5866,7 @@ pub fn check_node_at_path(node_dir: String) -> Result<Value, String> {
 pub fn scan_node_paths() -> Result<Value, String> {
     let mut found: Vec<Value> = vec![];
     let home = dirs::home_dir().unwrap_or_default();
+    let required_version = openclaw_node_requirement();
 
     let mut candidates: Vec<(String, String)> = vec![]; // (path, source)
 
@@ -4593,17 +6051,34 @@ pub fn scan_node_paths() -> Result<Value, String> {
             }
             seen_paths.insert(node_path_str.clone());
 
-            let mut cmd = Command::new(&node_bin);
+            let mut cmd = crate::utils::background_command(&node_bin);
             cmd.arg("--version");
             #[cfg(target_os = "windows")]
             cmd.creation_flags(0x08000000);
             if let Ok(o) = cmd.output() {
                 if o.status.success() {
                     let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    let compatible = required_version
+                        .as_deref()
+                        .map(|req| node_version_satisfies_requirement(&ver, req))
+                        .unwrap_or(true);
+                    let node_dir = node_bin
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| dir.clone());
                     let mut entry = serde_json::Map::new();
                     entry.insert("path".into(), Value::String(node_path_str));
+                    entry.insert("dir".into(), Value::String(node_dir));
                     entry.insert("version".into(), Value::String(ver));
                     entry.insert("source".into(), Value::String(source.clone()));
+                    entry.insert("compatible".into(), Value::Bool(compatible));
+                    entry.insert(
+                        "requiredVersion".into(),
+                        required_version
+                            .clone()
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    );
                     // 标记是否激活
                     let is_active = source.contains("ACTIVE");
                     entry.insert("active".into(), Value::Bool(is_active));
@@ -4653,6 +6128,32 @@ fn is_nvm_active_version(nvm_dir: &str, version_dir: &std::path::Path) -> bool {
 /// 保存用户自定义的 Node.js 路径到 ~/.openclaw/clawpanel.json
 #[tauri::command]
 pub fn save_custom_node_path(node_dir: String) -> Result<(), String> {
+    let detected = check_node_at_path(node_dir.clone())?;
+    if !detected
+        .get("installed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err("该目录下未找到 node 可执行文件，请确认路径正确。".into());
+    }
+    if !detected
+        .get("compatible")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        let version = detected
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let requirement = detected
+            .get("requiredVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("当前 OpenClaw 要求的版本");
+        return Err(format!(
+            "Node.js 版本过低：当前 {version}，要求 {requirement}。请升级 Node.js 后再使用该路径。"
+        ));
+    }
+
     let config_path = super::panel_config_path();
     if let Some(parent) = config_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -4801,7 +6302,7 @@ pub fn delete_backup(name: String) -> Result<(), String> {
     fs::remove_file(&path).map_err(|e| format!("删除失败: {e}"))
 }
 
-/// 获取当前用户 UID（macOS/Linux 用 id -u，Windows 返回 0）
+/// 获取当前用户 UID，供 macOS launchctl 的 gui/<uid> 服务域使用。
 #[allow(dead_code)]
 fn get_uid() -> Result<u32, String> {
     #[cfg(target_os = "windows")]
@@ -4821,100 +6322,99 @@ fn get_uid() -> Result<u32, String> {
     }
 }
 
-/// 重载 Gateway 配置（热重载，不重启进程）
-/// 通过 HTTP POST 向 Gateway 发送 reload 信号，避免触发完整的服务重启循环
-#[allow(dead_code)]
-async fn reload_gateway_via_http() -> Result<String, String> {
-    // 读取 gateway 端口和 token
-    let config_path = crate::commands::openclaw_dir().join("openclaw.json");
-    let content =
-        std::fs::read_to_string(&config_path).map_err(|e| format!("读取配置失败: {e}"))?;
-    let config: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("解析配置失败: {e}"))?;
+const OPENCLAW_NATIVE_CONFIG_RELOAD_VERSION_FLOOR: &str = "2026.7.1";
+const OPENCLAW_AGENT_ENTRIES_VERSION_FLOOR: &str = "2026.8.1";
 
-    let gw_port = config
-        .get("gateway")
-        .and_then(|g| g.get("port"))
-        .and_then(|p| p.as_u64())
-        .unwrap_or(18789) as u16;
-
-    let token = config
-        .get("gateway")
-        .and_then(|g| g.get("auth"))
-        .and_then(|a| a.get("token"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("");
-
-    // 尝试两个可能的 control UI 端口
-    let control_ports = [gw_port + 2, 18792];
-
-    for ctrl_port in control_ports {
-        let url = format!("http://127.0.0.1:{}/__api/reload", ctrl_port);
-        let client = crate::commands::build_http_client(
-            std::time::Duration::from_secs(5),
-            Some("ClawPanel"),
-        )?;
-
-        let mut req = client.post(&url);
-        if !token.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", token));
-        }
-
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                return Ok("Gateway 配置已热重载".to_string());
-            }
-            Ok(resp) => {
-                eprintln!(
-                    "[reload_gateway] 端口 {ctrl_port} 返回状态: {}",
-                    resp.status()
-                );
-            }
-            Err(e) => {
-                eprintln!("[reload_gateway] 端口 {ctrl_port} 请求失败: {e}");
-            }
-        }
-    }
-
-    // 所有 HTTP 重载方式都失败，回退到进程重启
-    eprintln!("[reload_gateway] HTTP 热重载不可用，将触发进程重启");
-    Err("Gateway HTTP 重载不可用".to_string())
+fn supports_agent_entries_version(version: &str) -> bool {
+    let parsed = parse_version(&base_version(version));
+    !parsed.is_empty() && parsed >= parse_version(OPENCLAW_AGENT_ENTRIES_VERSION_FLOOR)
 }
 
-/// 重载 Gateway 服务
-/// Windows/Linux: 优先尝试 HTTP 热重载（不重启进程）
-/// 如果 HTTP 重载失败，回退到 restart_service（会触发 Guardian 重启循环）
-#[allow(unused_variables)]
+fn supports_native_config_reload(version: &str) -> bool {
+    let version = parse_version(&base_version(version));
+    !version.is_empty() && version >= parse_version(OPENCLAW_NATIVE_CONFIG_RELOAD_VERSION_FLOOR)
+}
+
+pub(crate) fn installed_openclaw_version_from_files() -> Option<String> {
+    let cli_path = crate::utils::resolve_openclaw_cli_path()?;
+    let cli = std::path::Path::new(&cli_path);
+    // Unix 上的 npm 全局命令通常是链接，版本清单位于实际入口所在的包目录。
+    std::fs::canonicalize(cli)
+        .ok()
+        .filter(|resolved| resolved != cli)
+        .and_then(|resolved| read_version_from_installation(&resolved))
+        .or_else(|| read_version_from_installation(cli))
+}
+
+/// OpenClaw 2026.8.1 起持久化 Agent 注册表改为 agents.entries。
+/// 这里只读安装文件，不执行 CLI，供配置形状尚未出现时的兼容写入使用。
+pub(crate) fn installed_openclaw_supports_agent_entries() -> bool {
+    installed_openclaw_version_from_files()
+        .map(|value| supports_agent_entries_version(&value))
+        .unwrap_or(false)
+}
+
+async fn restart_gateway_internal(app: Option<&tauri::AppHandle>) -> Result<String, String> {
+    crate::commands::service::restart_service(
+        app.cloned()
+            .ok_or_else(|| "缺少 AppHandle，无法重启 Gateway".to_string())?,
+        "ai.openclaw.gateway".into(),
+    )
+    .await
+    .map(|_| "Gateway 已重启".to_string())
+}
+
+/// 让 Gateway 应用最新配置。
+/// OpenClaw 2026.7.1 起由内核文件监听器按变更类型执行热更新或安全重启；
+/// ClawPanel 不再探测面板自身的 HTTP 端口，也不重复打断正在运行的 Gateway。
 async fn reload_gateway_internal(app: Option<&tauri::AppHandle>) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let uid = get_uid()?;
-        let target = format!("gui/{uid}/ai.openclaw.gateway");
-        let output = tokio::process::Command::new("launchctl")
-            .args(["kickstart", "-k", &target])
-            .output()
-            .await
-            .map_err(|e| format!("重载失败: {e}"))?;
-        if output.status.success() {
-            Ok("Gateway 已重载".to_string())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("重载失败: {stderr}"))
+    if let Some(version) = get_local_version().await {
+        if supports_native_config_reload(&version) {
+            return Ok(format!(
+                "OpenClaw {version} 已接收配置变更，将由内核自动应用"
+            ));
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        match reload_gateway_via_http().await {
-            Ok(msg) => Ok(msg),
-            Err(_) => crate::commands::service::restart_service(
-                app.cloned()
-                    .ok_or_else(|| "缺少 AppHandle，无法回退到 Gateway 进程重启".to_string())?,
-                "ai.openclaw.gateway".into(),
-            )
-            .await
-            .map(|_| "Gateway 已重启".to_string()),
+
+    // 旧内核没有统一的配置监听契约，保留显式重启兼容路径。
+    restart_gateway_internal(app).await
+}
+
+/// 全局 Gateway 重启 mutex（单飞行锁）
+/// 保证同时只有一个重启操作在运行，彻底避免僵尸进程堆积（issue #243）
+static RESTART_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// 上一次重启完成的时间戳（用于 2 秒冷却，防止穿透式重复调用）
+static LAST_RESTART_FINISHED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+const RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 带单飞行锁和 2s 冷却的 restart 入口
+/// 即使前端穿透节流发来多个请求，后端也只串行执行，且 2s 内不重复
+async fn restart_gateway_guarded(app: Option<&tauri::AppHandle>) -> Result<String, String> {
+    // 获取 mutex：并发调用时串行化
+    let _guard = RESTART_MUTEX.lock().await;
+
+    // 2 秒冷却：如果刚刚才完成一次重启，跳过本次（配置已被前一次生效）
+    let last_finished = {
+        let guard = LAST_RESTART_FINISHED_AT.lock().unwrap();
+        *guard
+    };
+    if let Some(last) = last_finished {
+        if last.elapsed() < RESTART_COOLDOWN {
+            return Ok("Gateway 刚重启过，本次请求已合并（冷却中）".to_string());
         }
     }
+
+    let result = restart_gateway_internal(app).await;
+
+    // 无论成功失败都记录时间，避免失败后被重试风暴压爆
+    {
+        let mut guard = LAST_RESTART_FINISHED_AT.lock().unwrap();
+        *guard = Some(std::time::Instant::now());
+    }
+
+    result
 }
 
 #[tauri::command]
@@ -4922,10 +6422,10 @@ pub async fn reload_gateway(app: tauri::AppHandle) -> Result<String, String> {
     reload_gateway_internal(Some(&app)).await
 }
 
-/// 重启 Gateway 服务（与 reload_gateway 相同实现）
+/// 用户显式请求重启时才执行进程级 stop/start。
 #[tauri::command]
 pub async fn restart_gateway(app: tauri::AppHandle) -> Result<String, String> {
-    reload_gateway_internal(Some(&app)).await
+    restart_gateway_guarded(Some(&app)).await
 }
 
 /// 运行 openclaw doctor --fix 自动修复配置问题
@@ -4933,11 +6433,12 @@ pub async fn restart_gateway(app: tauri::AppHandle) -> Result<String, String> {
 pub async fn doctor_fix() -> Result<Value, String> {
     use crate::utils::openclaw_command_async;
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        openclaw_command_async().args(["doctor", "--fix"]).output(),
-    )
-    .await;
+    let mut command = openclaw_command_async();
+    command.args(["doctor", "--fix"]);
+    if installed_openclaw_supports_agent_entries() {
+        command.args(["--non-interactive", "--yes"]);
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await;
 
     match result {
         Ok(Ok(o)) => {
@@ -4958,7 +6459,7 @@ pub async fn doctor_fix() -> Result<Value, String> {
                 Err(format!("执行 doctor 失败: {e}"))
             }
         }
-        Err(_) => Err("doctor --fix 执行超时 (30s)".to_string()),
+        Err(_) => Err("doctor --fix 执行超时 (120s)".to_string()),
     }
 }
 
@@ -4967,11 +6468,12 @@ pub async fn doctor_fix() -> Result<Value, String> {
 pub async fn doctor_check() -> Result<Value, String> {
     use crate::utils::openclaw_command_async;
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        openclaw_command_async().args(["doctor"]).output(),
-    )
-    .await;
+    let mut command = openclaw_command_async();
+    command.arg("doctor");
+    if installed_openclaw_supports_agent_entries() {
+        command.arg("--non-interactive");
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await;
 
     match result {
         Ok(Ok(o)) => {
@@ -4984,7 +6486,7 @@ pub async fn doctor_check() -> Result<Value, String> {
             }))
         }
         Ok(Err(e)) => Err(format!("执行 doctor 失败: {e}")),
-        Err(_) => Err("doctor 执行超时 (20s)".to_string()),
+        Err(_) => Err("doctor 执行超时 (120s)".to_string()),
     }
 }
 
@@ -5014,31 +6516,530 @@ fn normalize_base_url(raw: &str) -> String {
     base
 }
 
-fn normalize_model_api_type(raw: &str) -> &'static str {
-    match raw.trim() {
-        "anthropic" | "anthropic-messages" => "anthropic-messages",
-        "google-gemini" => "google-gemini",
-        "openai" | "openai-completions" | "openai-responses" | "" => "openai-completions",
-        _ => "openai-completions",
+fn normalize_model_api_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "openai" | "openai-chat" | "openai-completions" => "openai-completions".into(),
+        "openai-codex-responses" => "openai-chatgpt-responses".into(),
+        "anthropic" | "anthropic-messages" => "anthropic-messages".into(),
+        "google-gemini" | "gemini" | "google" | "google-generative-ai" => {
+            "google-generative-ai".into()
+        }
+        other => other.to_string(),
     }
 }
 
 fn normalize_base_url_for_api(raw: &str, api_type: &str) -> String {
     let mut base = normalize_base_url(raw);
-    match normalize_model_api_type(api_type) {
+    match normalize_model_api_type(api_type).as_str() {
         "anthropic-messages" => {
             if !base.ends_with("/v1") {
                 base.push_str("/v1");
             }
             base
         }
-        "google-gemini" => base,
+        "google-generative-ai" | "google-vertex" => base,
         _ => {
             // 不再强制追加 /v1，尊重用户填写的 URL（火山引擎等第三方用 /v3 等路径）
             // 仅 Ollama (端口 11434) 自动补 /v1
             base
         }
     }
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first.is_ascii_alphabetic()) {
+        return false;
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn model_api_key_env_ref(raw: &str) -> Result<Option<String>, String> {
+    let value = raw.trim();
+    if value.starts_with("${") && value.ends_with('}') {
+        let key = &value[2..value.len() - 1];
+        if is_valid_env_key(key) {
+            return Ok(Some(key.to_string()));
+        }
+        return Err(format!("无效的环境变量引用: {value}"));
+    }
+    if let Some(key) = value.strip_prefix('$') {
+        if !key.is_empty() && is_valid_env_key(key) {
+            return Ok(Some(key.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim().trim_start_matches('\u{feff}');
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let line = line.strip_prefix("export ").unwrap_or(line).trim();
+    let (key, value) = line.split_once('=')?;
+    let key = key.trim();
+    if !is_valid_env_key(key) {
+        return None;
+    }
+    let mut value = value.trim().to_string();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
+        {
+            value = value[1..value.len() - 1].to_string();
+        }
+    }
+    Some((key.to_string(), value))
+}
+
+fn model_env_values() -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    if let Ok(cfg) = load_openclaw_json() {
+        if let Some(env) = cfg.get("env").and_then(|v| v.as_object()) {
+            for (key, value) in env {
+                if !is_valid_env_key(key) {
+                    continue;
+                }
+                if let Some(s) = value.as_str() {
+                    values.insert(key.clone(), s.to_string());
+                } else if value.is_number() || value.is_boolean() {
+                    values.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+    }
+    let env_path = super::openclaw_dir().join(".env");
+    if let Ok(content) = fs::read_to_string(env_path) {
+        for line in content.lines() {
+            if let Some((key, value)) = parse_dotenv_line(line) {
+                values.entry(key).or_insert(value);
+            }
+        }
+    }
+    values
+}
+
+fn home_path(parts: &[&str]) -> Option<PathBuf> {
+    let mut path = dirs::home_dir()?;
+    for part in parts {
+        path.push(part);
+    }
+    Some(path)
+}
+
+fn strip_config_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.trim().chars() {
+        if ch == '"' || ch == '\'' {
+            if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(ch);
+            }
+            out.push(ch);
+            continue;
+        }
+        if ch == '#' && quote.is_none() {
+            break;
+        }
+        out.push(ch);
+    }
+    let value = out.trim().trim_end_matches(',').trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
+        {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn parse_simple_config_blocks(raw: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut blocks: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut current = String::from("");
+    blocks.entry(current.clone()).or_default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current = trimmed.trim_matches(&['[', ']'][..]).trim().to_string();
+            blocks.entry(current.clone()).or_default();
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        blocks
+            .entry(current.clone())
+            .or_default()
+            .insert(key.trim().to_string(), strip_config_value(value));
+    }
+    blocks
+}
+
+fn first_env_ref(keys: &[&str]) -> (String, String) {
+    for key in keys {
+        if std::env::var(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return (format!("${{{key}}}"), "found".into());
+        }
+    }
+    if let Some(key) = keys.first() {
+        (format!("${{{key}}}"), "missing".into())
+    } else {
+        (String::new(), "none".into())
+    }
+}
+
+fn find_json_string(value: &Value, keys: &[&str], depth: usize) -> Option<String> {
+    if depth > 5 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(v) = map.get(*key).and_then(|v| v.as_str()) {
+                    if !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = find_json_string(v, keys, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        Value::Array(list) => {
+            for v in list {
+                if let Some(found) = find_json_string(v, keys, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+// 客户端配置导入需要把所有渲染必需的字段一次性塞进 Value，分组成 struct 反而会
+// 让调用站全部要先建一个临时结构体，可读性更差。这里显式 allow，仅作用于这个函数。
+#[allow(clippy::too_many_arguments)]
+fn push_client_candidate(
+    out: &mut Vec<Value>,
+    id: &str,
+    source: &str,
+    source_path: &str,
+    provider_key: &str,
+    display_name: &str,
+    base_url: &str,
+    api: &str,
+    api_key: &str,
+    api_key_status: &str,
+    models: Vec<String>,
+    importable: bool,
+    auth_hint: &str,
+    warning: &str,
+) {
+    out.push(json!({
+        "id": id,
+        "source": source,
+        "sourcePath": source_path,
+        "providerKey": provider_key,
+        "displayName": display_name,
+        "baseUrl": base_url,
+        "api": api,
+        "apiKey": api_key,
+        "apiKeyStatus": api_key_status,
+        "models": models,
+        "importable": importable,
+        "authHint": auth_hint,
+        "warning": warning,
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_json_client_file(
+    out: &mut Vec<Value>,
+    id: &str,
+    source: &str,
+    parts: &[&str],
+    provider_key: &str,
+    display_name: &str,
+    base_url: &str,
+    api: &str,
+    env_keys: &[&str],
+    default_model: &str,
+) {
+    let Some(path) = home_path(parts) else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    let model = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| find_json_string(&value, &["model", "defaultModel", "modelName"], 0))
+        .unwrap_or_else(|| default_model.to_string());
+    let (api_key, status) = first_env_ref(env_keys);
+    let warning = if status == "missing" {
+        "未在当前进程环境中检测到对应 API Key 环境变量。请先在 OpenClaw env 或 .env 中补齐后再导入。"
+    } else {
+        ""
+    };
+    push_client_candidate(
+        out,
+        id,
+        source,
+        &path.to_string_lossy(),
+        provider_key,
+        display_name,
+        base_url,
+        api,
+        &api_key,
+        &status,
+        vec![model],
+        status != "missing",
+        "",
+        warning,
+    );
+}
+
+#[tauri::command]
+pub fn scan_model_client_configs() -> Result<Value, String> {
+    let mut candidates = Vec::new();
+    if let Some(path) = home_path(&[".codex", "config.toml"]) {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let blocks = parse_simple_config_blocks(&raw);
+            let root = blocks.get("").cloned().unwrap_or_default();
+            let provider_id = root
+                .get("model_provider")
+                .cloned()
+                .unwrap_or_else(|| "openai".into());
+            let section = blocks
+                .get(&format!("model_providers.{provider_id}"))
+                .cloned()
+                .unwrap_or_default();
+            let model = root
+                .get("model")
+                .cloned()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "gpt-5.1-codex-mini".into());
+            let base_url = section.get("base_url").cloned().unwrap_or_else(|| {
+                if provider_id.contains("codex") {
+                    "https://chatgpt.com/backend-api/codex".into()
+                } else {
+                    "https://api.openai.com/v1".into()
+                }
+            });
+            let wire_api = section.get("wire_api").cloned().unwrap_or_default();
+            let explicit_env_key = section
+                .get("env_key")
+                .cloned()
+                .filter(|v| is_valid_env_key(v));
+            let env_key = explicit_env_key.or_else(|| {
+                if provider_id == "openai" {
+                    Some("OPENAI_API_KEY".into())
+                } else {
+                    None
+                }
+            });
+            let is_external_codex =
+                provider_id.contains("codex") || base_url.contains("chatgpt.com/backend-api/codex");
+            let api = if is_external_codex {
+                "openai-codex-responses"
+            } else if wire_api.contains("responses") {
+                "openai-responses"
+            } else {
+                "openai-completions"
+            };
+            let (api_key, status) = if let Some(key) = env_key.as_deref() {
+                if std::env::var(key)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    (format!("${{{key}}}"), "found")
+                } else {
+                    (format!("${{{key}}}"), "missing")
+                }
+            } else {
+                (String::new(), "none")
+            };
+            let provider_key = if provider_id == "openai" {
+                "codex-openai".to_string()
+            } else {
+                format!("codex-{provider_id}")
+            };
+            let warning = if is_external_codex {
+                "ChatGPT/Codex OAuth 令牌不会导入到 OpenClaw。请优先使用 Hermes 的 openai-codex 登录。"
+            } else if status == "none" {
+                "Codex 配置没有声明可安全引用的 env_key，无法自动导入 API Key。请在 Codex 配置中添加 env_key，或在 OpenClaw 中手动配置服务商密钥。"
+            } else if status == "missing" {
+                "未在当前进程环境中检测到 Codex 配置引用的 API Key 环境变量。请先在 OpenClaw env 或 .env 中补齐后再导入。"
+            } else {
+                ""
+            };
+            push_client_candidate(
+                &mut candidates,
+                "codex-cli",
+                "Codex CLI",
+                &path.to_string_lossy(),
+                &provider_key,
+                &format!("Codex CLI / {provider_id}"),
+                &base_url,
+                api,
+                &api_key,
+                status,
+                vec![model],
+                !is_external_codex && status != "none" && status != "missing",
+                if is_external_codex {
+                    "hermes auth login openai-codex"
+                } else {
+                    ""
+                },
+                warning,
+            );
+        }
+    }
+    scan_json_client_file(
+        &mut candidates,
+        "claude-code",
+        "Claude Code",
+        &[".claude", "settings.json"],
+        "anthropic",
+        "Anthropic / Claude Code",
+        "https://api.anthropic.com/v1",
+        "anthropic-messages",
+        &["ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN"],
+        "claude-sonnet-4-5-20250514",
+    );
+    scan_json_client_file(
+        &mut candidates,
+        "gemini-cli",
+        "Gemini CLI",
+        &[".gemini", "settings.json"],
+        "google",
+        "Google Gemini CLI",
+        "https://generativelanguage.googleapis.com/v1beta",
+        "google-generative-ai",
+        &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "gemini-2.5-pro",
+    );
+    for (env_key, provider_key, display_name, base_url, api, model) in [
+        (
+            "OPENAI_API_KEY",
+            "openai-env",
+            "OpenAI 环境变量",
+            std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
+            "openai-completions",
+            std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o".into()),
+        ),
+        (
+            "ANTHROPIC_API_KEY",
+            "anthropic-env",
+            "Anthropic 环境变量",
+            "https://api.anthropic.com/v1".into(),
+            "anthropic-messages",
+            std::env::var("ANTHROPIC_MODEL")
+                .unwrap_or_else(|_| "claude-sonnet-4-5-20250514".into()),
+        ),
+        (
+            "GEMINI_API_KEY",
+            "gemini-env",
+            "Gemini 环境变量",
+            "https://generativelanguage.googleapis.com/v1beta".into(),
+            "google-generative-ai",
+            std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-pro".into()),
+        ),
+    ] {
+        if std::env::var(env_key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            push_client_candidate(
+                &mut candidates,
+                provider_key,
+                "Environment",
+                env_key,
+                provider_key,
+                display_name,
+                &base_url,
+                api,
+                &format!("${{{env_key}}}"),
+                "found",
+                vec![model],
+                true,
+                "",
+                "",
+            );
+        }
+    }
+    Ok(json!({ "candidates": candidates }))
+}
+
+pub(super) fn resolve_model_api_key(api_key: &str) -> Result<String, String> {
+    let Some(key) = model_api_key_env_ref(api_key)? else {
+        return Ok(api_key.to_string());
+    };
+    let values = model_env_values();
+    if let Some(value) = values.get(&key).filter(|v| !v.is_empty()) {
+        return Ok(value.clone());
+    }
+    if let Ok(value) = std::env::var(&key) {
+        if !value.is_empty() {
+            return Ok(value);
+        }
+    }
+    Err(format!(
+        "API Key 引用了环境变量 {key}，但未在 openclaw.json env、~/.openclaw/.env 或当前进程环境中找到"
+    ))
+}
+
+fn resolve_model_api_key_value(api_key: &Value) -> Result<String, String> {
+    if let Some(api_key) = api_key.as_str() {
+        return resolve_model_api_key(api_key);
+    }
+    let Some(secret_ref) = api_key.as_object() else {
+        return Err("API Key 必须是字符串或 OpenClaw SecretRef".into());
+    };
+    let source = secret_ref
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let id = secret_ref
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if source != "env" || !is_valid_env_key(id) {
+        return Err("该 SecretRef 需要由 OpenClaw 运行时解析，请使用 OpenClaw 模型探测".into());
+    }
+    let values = model_env_values();
+    if let Some(value) = values.get(id).filter(|value| !value.trim().is_empty()) {
+        return Ok(value.clone());
+    }
+    if let Ok(value) = std::env::var(id) {
+        if !value.trim().is_empty() {
+            return Ok(value);
+        }
+    }
+    Err(format!(
+        "API Key 引用了环境变量 {id}，但未在 openclaw.json env、~/.openclaw/.env 或当前进程环境中找到"
+    ))
 }
 
 fn extract_error_message(text: &str, status: reqwest::StatusCode) -> String {
@@ -5054,22 +7055,27 @@ fn extract_error_message(text: &str, status: reqwest::StatusCode) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
+fn unsupported_direct_model_test(api_type: &str) -> String {
+    format!("该 API 类型需要由 OpenClaw 运行时验证: {api_type}")
+}
+
 /// 测试模型连通性：向 provider 发送一个简单的 chat completion 请求
 #[tauri::command]
 pub async fn test_model(
     base_url: String,
-    api_key: String,
+    api_key: Value,
     model_id: String,
     api_type: Option<String>,
 ) -> Result<String, String> {
     let api_type = normalize_model_api_type(api_type.as_deref().unwrap_or("openai-completions"));
-    let base = normalize_base_url_for_api(&base_url, api_type);
+    let base = normalize_base_url_for_api(&base_url, &api_type);
+    let api_key = resolve_model_api_key_value(&api_key)?;
 
     let client =
         crate::commands::build_http_client_no_proxy(std::time::Duration::from_secs(30), None)
             .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
-    let resp = match api_type {
+    let resp = match api_type.as_str() {
         "anthropic-messages" => {
             let url = format!("{}/messages", base);
             let body = json!({
@@ -5086,7 +7092,7 @@ pub async fn test_model(
             }
             req.send()
         }
-        "google-gemini" => {
+        "google-generative-ai" => {
             let url = format!(
                 "{}/models/{}:generateContent?key={}",
                 base, model_id, api_key
@@ -5096,7 +7102,24 @@ pub async fn test_model(
             });
             client.post(&url).json(&body).send()
         }
-        _ => {
+        "openai-responses" | "azure-openai-responses" => {
+            let url = format!("{}/responses", base);
+            let body = json!({
+                "model": model_id,
+                "input": "Hi",
+                "max_output_tokens": 16
+            });
+            let mut req = client.post(&url).json(&body);
+            if !api_key.is_empty() {
+                req = if api_type == "azure-openai-responses" {
+                    req.header("api-key", api_key.clone())
+                } else {
+                    req.header("Authorization", format!("Bearer {api_key}"))
+                };
+            }
+            req.send()
+        }
+        "openai-completions" | "ollama" => {
             let url = format!("{}/chat/completions", base);
             let body = json!({
                 "model": model_id,
@@ -5110,6 +7133,7 @@ pub async fn test_model(
             }
             req.send()
         }
+        _ => return Err(unsupported_direct_model_test(&api_type)),
     }
     .await
     .map_err(|e| {
@@ -5127,21 +7151,107 @@ pub async fn test_model(
 
     if !status.is_success() {
         let msg = extract_error_message(&text, status);
-        // 401/403 是认证错误，一定要报错
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(msg);
-        }
-        // 其他错误（400/422/429 等）：服务器可达、认证通过，仅模型对简单测试不兼容
-        // 返回成功但带提示和完整错误信息，方便前端展示
-        return Ok(format!(
-            "⚠ 连接正常（API 返回 {status}，部分模型对简单测试不兼容，不影响实际使用）\n{msg}"
-        ));
+        return Err(format!("API 返回 {status}: {msg}"));
     }
 
-    // 提取回复内容（兼容多种响应格式）
-    let reply = serde_json::from_str::<serde_json::Value>(&text)
+    let reply = extract_single_json_reply(&text);
+    if reply.is_empty() {
+        return Err("API 已响应但未解析出内容".to_string());
+    }
+
+    Ok(reply)
+}
+
+/// 从 SSE 流文本中累积 OpenAI 风格的 delta.content / delta.reasoning_content
+/// 格式示例：
+///   data: {"choices":[{"delta":{"content":"你好"}}]}
+///   data: {"choices":[{"delta":{"content":"，"}}]}
+///   data: [DONE]
+fn extract_sse_reply(text: &str) -> String {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut saw_data_line = false;
+    for line in text.lines() {
+        let data = if let Some(rest) = line.strip_prefix("data: ") {
+            rest
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            rest
+        } else {
+            continue;
+        };
+        saw_data_line = true;
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+            // OpenAI / 兼容后端：choices[0].delta.content
+            let delta = v
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("delta"));
+            if let Some(d) = delta {
+                if let Some(c) = d.get("content").and_then(|c| c.as_str()) {
+                    content.push_str(c);
+                }
+                if let Some(rc) = d.get("reasoning_content").and_then(|c| c.as_str()) {
+                    reasoning.push_str(rc);
+                }
+            }
+            // Anthropic streaming: {"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}
+            if v.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
+                if let Some(c) = v
+                    .get("delta")
+                    .and_then(|d| d.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    content.push_str(c);
+                }
+            }
+        }
+    }
+    if !saw_data_line {
+        return String::new();
+    }
+    if !content.is_empty() {
+        content
+    } else if !reasoning.is_empty() {
+        format!("[reasoning] {reasoning}")
+    } else {
+        String::new()
+    }
+}
+
+/// 从单个 JSON 响应中提取 reply（兼容 OpenAI / Anthropic / Gemini / DashScope 非流式）
+fn extract_single_json_reply(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
         .ok()
         .and_then(|v| {
+            if let Some(t) = v
+                .get("output_text")
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(t.to_string());
+            }
+            if let Some(output) = v.get("output").and_then(|o| o.as_array()) {
+                let text = output
+                    .iter()
+                    .filter_map(|item| item.get("content").and_then(|c| c.as_array()))
+                    .flatten()
+                    .filter(|part| {
+                        matches!(
+                            part.get("type").and_then(|t| t.as_str()),
+                            Some("output_text") | Some("text")
+                        )
+                    })
+                    .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("");
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
             if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
                 let text = arr
                     .iter()
@@ -5165,7 +7275,6 @@ pub async fn test_model(
             {
                 return Some(t.to_string());
             }
-            // 标准 OpenAI 格式: choices[0].message.content
             if let Some(msg) = v
                 .get("choices")
                 .and_then(|c| c.get(0))
@@ -5175,7 +7284,6 @@ pub async fn test_model(
                 if !content.is_empty() {
                     return Some(content.to_string());
                 }
-                // reasoning 模型
                 if let Some(rc) = msg
                     .get("reasoning_content")
                     .and_then(|c| c.as_str())
@@ -5184,7 +7292,6 @@ pub async fn test_model(
                     return Some(format!("[reasoning] {rc}"));
                 }
             }
-            // DashScope 格式: output.text
             if let Some(t) = v
                 .get("output")
                 .and_then(|o| o.get("text"))
@@ -5195,26 +7302,286 @@ pub async fn test_model(
             }
             None
         })
-        .unwrap_or_else(|| "（模型已响应）".into());
+        .unwrap_or_default()
+}
 
-    Ok(reply)
+/// 测试模型（详细版 #Compat-1）：返回完整 req/resp 信息，供前端 debug 面板展示
+///
+/// 相比 test_model：
+/// - 不会因 400/422/429 等吞掉错误返回"连接正常"，一律如实回传 status + body
+/// - 返回结构化 JSON：success/status/req_url/req_body/resp_body/reply/error/elapsed_ms/used_api
+/// - 前端拿到后可以直接渲染 debug 面板，无需在 webview 里走外部 fetch（规避 status 0）
+/// - OpenAI 兼容路径使用 stream:true（绕开某些 new-api 后端的 non-streaming bug，
+///   并与真实对话行为一致）
+#[tauri::command]
+pub async fn test_model_verbose(
+    base_url: String,
+    api_key: Value,
+    model_id: String,
+    api_type: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use std::time::Instant;
+    let api_type_norm =
+        normalize_model_api_type(api_type.as_deref().unwrap_or("openai-completions"));
+    let base = normalize_base_url_for_api(&base_url, &api_type_norm);
+    let api_key = resolve_model_api_key_value(&api_key)?;
+    let start = Instant::now();
+
+    let client =
+        crate::commands::build_http_client_no_proxy(std::time::Duration::from_secs(30), None)
+            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    // 关键：显式 Accept-Encoding: identity 禁止响应压缩，避免：
+    // - reqwest 未启用 brotli feature 时，provider 返回 Content-Encoding: br 导致 text() 失败
+    // - 某些 CDN 会根据默认 UA 自动压缩响应
+    // 测试请求的响应体很小（几百字节），不压缩的性能损失可忽略
+    let (used_api, req_url, req_body_json, req_builder) = match api_type_norm.as_str() {
+        "anthropic-messages" => {
+            let url = format!("{}/messages", base);
+            let body = json!({
+                "model": model_id,
+                "messages": [{"role": "user", "content": "你好，请用一句话回复"}],
+                "max_tokens": 200,
+            });
+            let mut req = client
+                .post(&url)
+                .header("anthropic-version", "2023-06-01")
+                .header("Accept-Encoding", "identity")
+                .json(&body);
+            if !api_key.is_empty() {
+                req = req.header("x-api-key", api_key.clone());
+            }
+            ("Anthropic Messages", url, body, req)
+        }
+        "google-generative-ai" => {
+            let url_display = format!("{}/models/{}:generateContent?key=***", base, model_id);
+            let url_real = format!(
+                "{}/models/{}:generateContent?key={}",
+                base, model_id, api_key
+            );
+            let body = json!({
+                "contents": [{"role": "user", "parts": [{"text": "你好，请用一句话回复"}]}]
+            });
+            let req = client
+                .post(&url_real)
+                .header("Accept-Encoding", "identity")
+                .json(&body);
+            ("Gemini", url_display, body, req)
+        }
+        "openai-responses" | "azure-openai-responses" => {
+            let url = format!("{}/responses", base);
+            let body = json!({
+                "model": model_id,
+                "input": "你好，请用一句话回复",
+                "max_output_tokens": 200
+            });
+            let mut req = client
+                .post(&url)
+                .header("Accept-Encoding", "identity")
+                .json(&body);
+            if !api_key.is_empty() {
+                req = if api_type_norm == "azure-openai-responses" {
+                    req.header("api-key", api_key.clone())
+                } else {
+                    req.header("Authorization", format!("Bearer {api_key}"))
+                };
+            }
+            ("Responses", url, body, req)
+        }
+        "openai-completions" | "ollama" => {
+            let url = format!("{}/chat/completions", base);
+            // 关键：测试请求用 stream: true 而非 stream: false
+            // 理由：部分兼容网关的 non-streaming 分支对某些模型会返回 200 + 空 body，
+            // 而 streaming 分支是真实对话路径，所有 provider 都稳定支持。
+            // 测试走 stream: true + SSE 累积，行为与真实对话一致。
+            let body = json!({
+                "model": model_id,
+                "messages": [{"role": "user", "content": "你好，请用一句话回复"}],
+                "max_tokens": 200,
+                "stream": true
+            });
+            let mut req = client
+                .post(&url)
+                .header("Accept-Encoding", "identity")
+                .header("Accept", "text/event-stream")
+                .json(&body);
+            if !api_key.is_empty() {
+                req = req.header("Authorization", format!("Bearer {api_key}"));
+            }
+            ("Chat Completions (SSE)", url, body, req)
+        }
+        _ => return Err(unsupported_direct_model_test(&api_type_norm)),
+    };
+
+    let resp_result = req_builder.send().await;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    let resp = match resp_result {
+        Ok(r) => r,
+        Err(e) => {
+            let error = if e.is_timeout() {
+                "请求超时 (30s)".to_string()
+            } else if e.is_connect() {
+                format!("连接失败: {e}")
+            } else {
+                format!("请求失败: {e}")
+            };
+            return Ok(json!({
+                "success": false,
+                "status": 0,
+                "reqUrl": req_url,
+                "reqBody": req_body_json,
+                "respBody": "",
+                "reply": "",
+                "error": error,
+                "elapsedMs": elapsed_ms,
+                "usedApi": used_api,
+            }));
+        }
+    };
+
+    let status = resp.status();
+    let status_code = status.as_u16();
+
+    // 先抓取响应头（text() 会消耗 resp）—— 这是关键诊断信息：
+    // Content-Encoding 告诉我们是否压缩、是 br/gzip/zstd 还是啥
+    // Content-Type 告诉我们是否是 JSON / text
+    // Content-Length 告诉我们服务器声明的响应体大小
+    let resp_headers = {
+        let mut map = serde_json::Map::new();
+        for (k, v) in resp.headers().iter() {
+            map.insert(
+                k.to_string(),
+                serde_json::Value::String(v.to_str().unwrap_or("<non-utf8>").to_string()),
+            );
+        }
+        serde_json::Value::Object(map)
+    };
+
+    // 读取响应体：改用 bytes() 拿原始字节（reqwest 会按 Content-Encoding 自动解压），
+    // 然后自己做 UTF-8 decode。这样：
+    // 1. 失败时能给出更精确的错误分类（网络错误 vs 解压错误 vs UTF-8 错误）
+    // 2. UTF-8 失败时能 fallback 到 hex dump + lossy string，方便诊断
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            let mut err_chain = format!("{e}");
+            let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
+            while let Some(s) = src {
+                err_chain.push_str(&format!(" → {s}"));
+                src = std::error::Error::source(s);
+            }
+            return Ok(json!({
+                "success": false,
+                "status": status_code,
+                "reqUrl": req_url,
+                "reqBody": req_body_json,
+                "respHeaders": resp_headers,
+                "respBody": "",
+                "respRawHex": "",
+                "respByteCount": 0,
+                "reply": "",
+                "error": format!("读取响应字节失败: {err_chain}"),
+                "elapsedMs": elapsed_ms,
+                "usedApi": used_api,
+            }));
+        }
+    };
+    let byte_count = bytes.len();
+
+    // 前 200 字节的 hex dump（无论成功失败都附上，方便调试）
+    let hex_preview = bytes
+        .iter()
+        .take(200)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    // 尝试严格 UTF-8 decode；失败时 fallback 到 lossy 并在 error 里带上诊断
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(s) => s.to_string(),
+        Err(e) => {
+            let lossy = String::from_utf8_lossy(&bytes).into_owned();
+            let ascii_preview: String = bytes
+                .iter()
+                .take(80)
+                .map(|&b| {
+                    if (0x20..=0x7e).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            return Ok(json!({
+                "success": false,
+                "status": status_code,
+                "reqUrl": req_url,
+                "reqBody": req_body_json,
+                "respHeaders": resp_headers,
+                "respBody": lossy,
+                "respRawHex": hex_preview,
+                "respByteCount": byte_count,
+                "reply": "",
+                "error": format!("响应体 UTF-8 解码失败: {e} | 字节数={byte_count} | 前 80 字节 ASCII='{ascii_preview}'"),
+                "elapsedMs": elapsed_ms,
+                "usedApi": used_api,
+            }));
+        }
+    };
+
+    // 提取 reply 文本：同时兼容 SSE 流（stream:true）和单次 JSON（stream:false）
+    // 优先尝试 SSE 解析（OpenAI 兼容路径现在用 stream:true），失败再回退到单 JSON
+    let reply = {
+        let sse_reply = extract_sse_reply(&text);
+        if !sse_reply.is_empty() {
+            sse_reply
+        } else {
+            extract_single_json_reply(&text)
+        }
+    };
+
+    let success = status.is_success() && !reply.is_empty();
+    let error = if !status.is_success() {
+        Some(extract_error_message(&text, status))
+    } else if reply.is_empty() {
+        Some("API 已响应但未解析出内容".to_string())
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "success": success,
+        "status": status_code,
+        "reqUrl": req_url,
+        "reqBody": req_body_json,
+        "respHeaders": resp_headers,
+        "respBody": text,
+        "respRawHex": hex_preview,
+        "respByteCount": byte_count,
+        "reply": reply,
+        "error": error,
+        "elapsedMs": elapsed_ms,
+        "usedApi": used_api,
+    }))
 }
 
 /// 获取服务商的远程模型列表（调用 /models 接口）
 #[tauri::command]
 pub async fn list_remote_models(
     base_url: String,
-    api_key: String,
+    api_key: Value,
     api_type: Option<String>,
 ) -> Result<Vec<String>, String> {
     let api_type = normalize_model_api_type(api_type.as_deref().unwrap_or("openai-completions"));
-    let base = normalize_base_url_for_api(&base_url, api_type);
+    let base = normalize_base_url_for_api(&base_url, &api_type);
+    let api_key = resolve_model_api_key_value(&api_key)?;
 
     let client =
         crate::commands::build_http_client_no_proxy(std::time::Duration::from_secs(15), None)
             .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
-    let resp = match api_type {
+    let resp = match api_type.as_str() {
         "anthropic-messages" => {
             let url = format!("{}/models", base);
             let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
@@ -5223,11 +7590,11 @@ pub async fn list_remote_models(
             }
             req.send()
         }
-        "google-gemini" => {
+        "google-generative-ai" => {
             let url = format!("{}/models?key={}", base, api_key);
             client.get(&url).send()
         }
-        _ => {
+        "openai-completions" | "openai-responses" | "ollama" => {
             let url = format!("{}/models", base);
             let mut req = client.get(&url);
             if !api_key.is_empty() {
@@ -5235,6 +7602,15 @@ pub async fn list_remote_models(
             }
             req.send()
         }
+        "azure-openai-responses" => {
+            let url = format!("{}/models", base);
+            let mut req = client.get(&url);
+            if !api_key.is_empty() {
+                req = req.header("api-key", api_key.clone());
+            }
+            req.send()
+        }
+        _ => return Err(unsupported_direct_model_test(&api_type)),
     }
     .await
     .map_err(|e| {
@@ -5251,6 +7627,13 @@ pub async fn list_remote_models(
     let text = resp.text().await.unwrap_or_default();
 
     if !status.is_success() {
+        // 404/405/501 = 服务商不支持 /models 接口，给用户友好提示而非技术错误
+        let code = status.as_u16();
+        if code == 404 || code == 405 || code == 501 {
+            return Err(
+                "[NOT_SUPPORTED] 该服务商不支持自动获取模型列表，请手动输入模型 ID".to_string(),
+            );
+        }
         let msg = extract_error_message(&text, status);
         return Err(format!("获取模型列表失败: {msg}"));
     }
@@ -5346,7 +7729,7 @@ pub fn uninstall_gateway() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         // 直接杀死 gateway 相关的 node.exe 进程，不走慢 CLI
-        let _ = Command::new("taskkill")
+        let _ = crate::utils::background_command("taskkill")
             .args(["/f", "/im", "node.exe", "/fi", "WINDOWTITLE eq openclaw*"])
             .creation_flags(0x08000000)
             .output();
@@ -5410,73 +7793,12 @@ pub fn patch_model_vision() -> Result<bool, String> {
     Ok(changed)
 }
 
-/// 检查 ClawPanel 自身是否有新版本（GitHub → Gitee 自动降级）
+/// 检查 ClawPanel 自身是否有新版本（官网唯一发现源）
 #[tauri::command]
 pub async fn check_panel_update() -> Result<Value, String> {
-    let client =
-        crate::commands::build_http_client(std::time::Duration::from_secs(8), Some("ClawPanel"))
-            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-
-    // 先尝试 GitHub，失败后降级 Gitee
-    let sources = [
-        (
-            "https://api.github.com/repos/qingchencloud/clawpanel/releases/latest",
-            "https://github.com/qingchencloud/clawpanel/releases",
-            "github",
-        ),
-        (
-            "https://gitee.com/api/v5/repos/QtCodeCreators/clawpanel/releases/latest",
-            "https://gitee.com/QtCodeCreators/clawpanel/releases",
-            "gitee",
-        ),
-    ];
-
-    let mut last_err = String::new();
-    for (api_url, releases_url, source) in &sources {
-        match client.get(*api_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let json: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("解析响应失败: {e}"))?;
-
-                let tag = json
-                    .get("tag_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim_start_matches('v')
-                    .to_string();
-
-                if tag.is_empty() {
-                    last_err = format!("{source}: 未找到版本号");
-                    continue;
-                }
-
-                let mut result = serde_json::Map::new();
-                result.insert("latest".into(), Value::String(tag));
-                result.insert(
-                    "url".into(),
-                    json.get("html_url")
-                        .cloned()
-                        .unwrap_or(Value::String(releases_url.to_string())),
-                );
-                result.insert("source".into(), Value::String(source.to_string()));
-                result.insert(
-                    "downloadUrl".into(),
-                    Value::String("https://claw.qt.cool".into()),
-                );
-                return Ok(Value::Object(result));
-            }
-            Ok(resp) => {
-                last_err = format!("{source}: HTTP {}", resp.status());
-            }
-            Err(e) => {
-                last_err = format!("{source}: {e}");
-            }
-        }
-    }
-
-    Err(last_err)
+    super::site_api::site_latest_for_panel_update()
+        .await
+        .map_err(|e| format!("官网版本接口不可用: {e}"))
 }
 
 // === 面板配置 (clawpanel.json) ===
@@ -5517,6 +7839,36 @@ pub fn write_panel_config(config: Value) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(&config).map_err(|e| format!("序列化失败: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("写入失败: {e}"))
+}
+
+fn path_without_curdir_string(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let separator = if raw.contains('\\') {
+        '\\'
+    } else {
+        std::path::MAIN_SEPARATOR
+    };
+    raw.split(['/', '\\'])
+        .filter(|component| *component != ".")
+        .collect::<Vec<_>>()
+        .join(&separator.to_string())
+}
+
+fn bind_openclaw_cli_path(cli_path: &std::path::Path) -> Result<(), String> {
+    let mut config = read_panel_config().unwrap_or_else(|_| json!({}));
+    if !config.is_object() {
+        config = json!({});
+    }
+    if let Some(obj) = config.as_object_mut() {
+        obj.insert(
+            "openclawCliPath".into(),
+            Value::String(path_without_curdir_string(cli_path)),
+        );
+    }
+    write_panel_config(config)?;
+    super::refresh_enhanced_path();
+    crate::commands::service::invalidate_cli_detection_cache();
+    Ok(())
 }
 
 /// 重启应用（用于设置变更后自动重启）
@@ -5585,8 +7937,12 @@ pub fn check_git() -> Result<Value, String> {
     } else {
         find_git_path()
     };
-    let mut cmd = Command::new(&git);
+    // #Compat-4: 优先用 find_git_path 拿到的绝对路径执行 --version（避免依赖子进程 PATH），
+    // 回退到 "git" 时也把 enhanced_path 注入子进程 PATH，让刚装完 git 的场景立即可识别。
+    let exec = git_path.as_deref().unwrap_or(&git);
+    let mut cmd = crate::utils::background_command(exec);
     cmd.arg("--version");
+    cmd.env("PATH", super::enhanced_path());
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000);
     match cmd.output() {
@@ -5755,7 +8111,7 @@ pub fn scan_git_paths() -> Result<Value, String> {
         }
         seen.insert(canonical.clone());
 
-        let mut cmd = Command::new(path);
+        let mut cmd = crate::utils::background_command(path);
         cmd.arg("--version");
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000);
@@ -5787,7 +8143,7 @@ pub async fn auto_install_git(app: tauri::AppHandle) -> Result<String, String> {
         use std::io::{BufRead, BufReader};
         // 尝试 winget
         let _ = app.emit("upgrade-log", "尝试使用 winget 安装 Git...");
-        let mut child = Command::new("winget")
+        let mut child = crate::utils::background_command("winget")
             .args([
                 "install",
                 "--id",
@@ -5825,6 +8181,10 @@ pub async fn auto_install_git(app: tauri::AppHandle) -> Result<String, String> {
             .map_err(|e| format!("等待 winget 完成失败: {e}"))?;
         if status.success() {
             let _ = app.emit("upgrade-log", "Git 安装成功！");
+            // #Compat-4: 刷新 PATH 缓存，使 check_git 能立即检测到新装的 git，
+            // 避免用户反馈「装完不识别，重启客户端才能用」
+            super::refresh_enhanced_path();
+            crate::commands::service::invalidate_cli_detection_cache();
             return Ok("Git 已通过 winget 安装".to_string());
         }
         Err("winget 安装 Git 失败，请手动下载安装: https://git-scm.com/downloads".to_string())
@@ -5842,6 +8202,9 @@ pub async fn auto_install_git(app: tauri::AppHandle) -> Result<String, String> {
         let status = child.wait().map_err(|e| format!("等待安装完成失败: {e}"))?;
         if status.success() {
             let _ = app.emit("upgrade-log", "Git 安装已触发，请在弹出的窗口中确认安装。");
+            // #Compat-4: 刷新缓存（即便是"触发"而非同步完成，下次检测时缓存也已清）
+            super::refresh_enhanced_path();
+            crate::commands::service::invalidate_cli_detection_cache();
             return Ok("已触发 xcode-select 安装，请在弹窗中确认".to_string());
         }
         Err(
@@ -5927,9 +8290,128 @@ pub async fn auto_install_git(app: tauri::AppHandle) -> Result<String, String> {
         let status = child.wait().map_err(|e| format!("等待安装完成失败: {e}"))?;
         if status.success() {
             let _ = app.emit("upgrade-log", "Git 安装成功！");
+            // #Compat-4: 刷新 PATH 缓存，使 check_git 立即识别新装的 git
+            super::refresh_enhanced_path();
+            crate::commands::service::invalidate_cli_detection_cache();
             return Ok("Git 已安装".to_string());
         }
         Err("Git 安装失败，请手动执行: sudo apt install git".to_string())
+    }
+}
+
+/// 尝试自动安装或升级 Node.js LTS
+#[tauri::command]
+pub async fn auto_install_node(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Emitter;
+
+    let _ = app.emit("upgrade-log", "正在尝试安装或升级 Node.js LTS...");
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        let run_winget = |mode: &str| -> Result<std::process::Child, String> {
+            let mut args = vec![
+                mode,
+                "--id",
+                "OpenJS.NodeJS.LTS",
+                "-e",
+                "--source",
+                "winget",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ];
+            if mode == "upgrade" {
+                args.push("--silent");
+            }
+            let mut cmd = crate::utils::background_command("winget");
+            cmd.args(args)
+                .creation_flags(0x08000000)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("winget 不可用，请手动升级 Node.js: {e}"))
+        };
+
+        let stream_child_logs = |app_handle: &tauri::AppHandle, child: &mut std::process::Child| {
+            let stderr = child.stderr.take();
+            let stdout = child.stdout.take();
+            let app_for_stderr = app_handle.clone();
+            let stderr_handle = std::thread::spawn(move || {
+                if let Some(pipe) = stderr {
+                    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                        let _ = app_for_stderr.emit("upgrade-log", &line);
+                    }
+                }
+            });
+            if let Some(pipe) = stdout {
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    let _ = app_handle.emit("upgrade-log", &line);
+                }
+            }
+            let _ = stderr_handle.join();
+        };
+
+        let _ = app.emit("upgrade-progress", 20);
+        let _ = app.emit("upgrade-log", "尝试通过 winget 升级 Node.js LTS...");
+        let mut child = run_winget("upgrade")?;
+        stream_child_logs(&app, &mut child);
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("等待 winget 升级 Node.js 失败: {e}"))?;
+        if !status.success() {
+            let _ = app.emit("upgrade-progress", 45);
+            let _ = app.emit("upgrade-log", "升级命令未成功，尝试改用 winget install...");
+            let mut install_child = run_winget("install")?;
+            stream_child_logs(&app, &mut install_child);
+            let install_status = install_child
+                .wait()
+                .map_err(|e| format!("等待 winget 安装 Node.js 失败: {e}"))?;
+            if !install_status.success() {
+                let requirement = openclaw_node_requirement()
+                    .unwrap_or_else(|| "当前 OpenClaw 要求的版本".to_string());
+                return Err(format!(
+                    "winget 安装/升级 Node.js 失败，请手动安装满足 {requirement} 的 Node.js：https://nodejs.org/"
+                ));
+            }
+        }
+
+        let _ = app.emit("upgrade-progress", 75);
+        let _ = app.emit("upgrade-log", "正在刷新 PATH 并重新检测 Node.js...");
+        super::refresh_enhanced_path();
+        crate::commands::service::invalidate_cli_detection_cache();
+        let node = check_node()?;
+        if node
+            .get("compatible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let _ = app.emit("upgrade-progress", 100);
+            return Ok("Node.js 已安装或升级，请重新检测后启动 Gateway".into());
+        }
+        let version = node
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let requirement = node
+            .get("requiredVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("当前 OpenClaw 要求的版本");
+        Err(format!(
+            "Node.js 升级后仍不满足要求：当前 {version}，要求 {requirement}。请重启 ClawPanel 或手动安装新版 Node.js。"
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Err("请通过官网、Homebrew、nvm 或 fnm 升级 Node.js 后重新检测。".into())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err("请使用系统包管理器、nvm 或 fnm 升级 Node.js 后重新检测。".into())
     }
 }
 
@@ -5953,4 +8435,812 @@ pub fn invalidate_path_cache() -> Result<(), String> {
     super::refresh_enhanced_path();
     crate::commands::service::invalidate_cli_detection_cache();
     Ok(())
+}
+
+#[cfg(test)]
+mod write_openclaw_config_merge_tests {
+    use super::apply_reset_inheritance;
+    use super::calibration_richness_score;
+    use super::fallback_openclaw_node_requirement;
+    use super::merge_configs_preserving_fields;
+    use super::node_version_satisfies_requirement;
+    use super::normalize_model_api_type;
+    use super::path_without_curdir_string;
+    use super::promote_nested_standalone_dir;
+    use super::replace_standalone_install;
+    use super::resolve_model_api_key_value;
+    #[cfg(target_os = "windows")]
+    use super::resolve_openclaw_cli_input_path;
+    use super::select_calibration_source;
+    use super::should_fallback_standalone_to_npm;
+    use super::standalone_bundled_node_bin;
+    use super::standalone_install_dir_impl;
+    use super::standalone_install_version;
+    use super::strip_retired_openclaw_fields;
+    use super::strip_ui_fields;
+    use super::supports_native_config_reload;
+    use super::validate_model_provider_env_refs;
+    use super::verify_installed_openclaw_runtime_dependencies;
+    use super::verify_standalone_install;
+    use super::write_verified_json_with_backup;
+    use serde_json::{json, Value};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn post_merge_owner_cleanup_preserves_surface_semantics() {
+        let config = json!({
+            "agents": {"ownership":"explicit", "defaults": {
+                "systemAgent":{"agentId":"beta"}, "sessionStore":{"agentId":"alpha"}
+            }, "entries": {"alpha":{"default":true,"isDefault":true,"tools":{"deny":["exec"]}},"beta":{}}},
+            "gateway":{"auth":{"mode":"token","token":"isolated-fixture-no-secret"}}
+        });
+        let cleaned = strip_ui_fields(config.clone());
+        assert_eq!(
+            cleaned["agents"]["entries"]["alpha"],
+            json!({"tools":{"deny":["exec"]}})
+        );
+        assert_eq!(cleaned["agents"]["defaults"], config["agents"]["defaults"]);
+        assert_eq!(cleaned["gateway"], config["gateway"]);
+        for legacy in [
+            json!({"agents":{"entries":{"alpha":{"default":true},"beta":{}}}}),
+            json!({"agents":{"list":[{"id":"alpha","default":true},{"id":"beta"}]}}),
+        ] {
+            assert_eq!(strip_ui_fields(legacy.clone()), legacy);
+        }
+    }
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("clawpanel-{name}-{}-{suffix}", std::process::id()))
+    }
+
+    #[test]
+    fn standalone_activation_replaces_verified_staging() {
+        let root = unique_temp_dir("standalone-swap");
+        let install_dir = root.join("install");
+        let staging_dir = root.join("staging");
+        let backup_dir = root.join("backup");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(install_dir.join("old.txt"), "old").unwrap();
+        std::fs::write(staging_dir.join("new.txt"), "new").unwrap();
+
+        replace_standalone_install(&staging_dir, &install_dir, &backup_dir).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(install_dir.join("new.txt")).unwrap(),
+            "new"
+        );
+        assert!(!install_dir.join("old.txt").exists());
+        assert!(!backup_dir.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn standalone_activation_restores_old_install_on_failure() {
+        let root = unique_temp_dir("standalone-rollback");
+        let install_dir = root.join("install");
+        let missing_staging_dir = root.join("missing-staging");
+        let backup_dir = root.join("backup");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("old.txt"), "old").unwrap();
+
+        assert!(
+            replace_standalone_install(&missing_staging_dir, &install_dir, &backup_dir).is_err()
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(install_dir.join("old.txt")).unwrap(),
+            "old"
+        );
+        assert!(!backup_dir.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn standalone_validation_rejects_missing_runtime_dependency() {
+        let root = unique_temp_dir("standalone-runtime-missing");
+        #[cfg(target_os = "windows")]
+        let cli_name = "openclaw.cmd";
+        #[cfg(not(target_os = "windows"))]
+        let cli_name = "openclaw";
+        let package_dir = root
+            .join("node_modules")
+            .join("@qingchencloud")
+            .join("openclaw-zh");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(root.join(cli_name), "").unwrap();
+        std::fs::write(root.join("VERSION"), "openclaw_version=2026.7.1-zh.2\n").unwrap();
+        std::fs::write(
+            package_dir.join("package.json"),
+            serde_json::to_vec(&json!({
+                "name": "@qingchencloud/openclaw-zh",
+                "version": "2026.7.1-zh.2",
+                "dependencies": {
+                    "@openclaw/ai": "2026.7.1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let error = verify_standalone_install(&root, "2026.7.1-zh.2").unwrap_err();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(error.contains("缺少运行时依赖"));
+        assert!(error.contains("@openclaw/ai"));
+    }
+
+    #[test]
+    fn npm_validation_rejects_missing_runtime_dependency_and_accepts_complete_tree() {
+        let root = unique_temp_dir("npm-runtime-validation");
+        #[cfg(target_os = "windows")]
+        let cli_name = "openclaw.cmd";
+        #[cfg(not(target_os = "windows"))]
+        let cli_name = "openclaw";
+        let cli_path = root.join(cli_name);
+        let package_dir = root
+            .join("node_modules")
+            .join("@qingchencloud")
+            .join("openclaw-zh");
+        let dependency_dir = root.join("node_modules").join("@openclaw").join("ai");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(&cli_path, "").unwrap();
+        std::fs::write(
+            package_dir.join("package.json"),
+            serde_json::to_vec(&json!({
+                "name": "@qingchencloud/openclaw-zh",
+                "version": "2026.7.1-2-zh.1",
+                "dependencies": { "@openclaw/ai": "2026.7.1-2" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let error = verify_installed_openclaw_runtime_dependencies(&cli_path).unwrap_err();
+        assert!(error.contains("缺少运行时依赖"));
+        assert!(error.contains("@openclaw/ai"));
+
+        std::fs::create_dir_all(&dependency_dir).unwrap();
+        std::fs::write(
+            dependency_dir.join("package.json"),
+            serde_json::to_vec(&json!({
+                "name": "@openclaw/ai",
+                "version": "2026.7.1-2"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        verify_installed_openclaw_runtime_dependencies(&cli_path).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression guard: Issue #127 merge keeps full provider map when the UI payload
+    /// only touches one provider — `sync_providers_to_agent_models` must use the same
+    /// merged view (see `write_openclaw_config`), not the raw `config` argument.
+    #[test]
+    fn partial_models_merge_retains_other_providers() {
+        let existing = json!({
+            "models": {
+                "providers": {
+                    "a": { "models": [{ "id": "m1" }] },
+                    "b": { "models": [{ "id": "m2" }] }
+                }
+            }
+        });
+        let new = json!({
+            "models": {
+                "providers": {
+                    "a": {
+                        "baseUrl": "http://example",
+                        "models": [{ "id": "m1" }]
+                    }
+                }
+            }
+        });
+        let merged = merge_configs_preserving_fields(&existing, &new);
+        let prov = merged
+            .pointer("/models/providers")
+            .and_then(|p| p.as_object())
+            .expect("merged.models.providers");
+        assert!(prov.contains_key("a"));
+        assert!(
+            prov.contains_key("b"),
+            "merged config must retain provider b when the write payload omits it"
+        );
+        assert_eq!(prov["a"]["baseUrl"], json!("http://example"));
+    }
+
+    #[test]
+    fn provider_null_tombstone_deletes_only_target_provider() {
+        let existing = json!({
+            "models": { "providers": {
+                "a": { "models": [{ "id": "m1" }] },
+                "b": { "models": [{ "id": "m2" }] }
+            }},
+            "browser": { "profiles": { "keep": {} } }
+        });
+        let patch = json!({ "models": { "providers": { "a": null } } });
+        let merged = merge_configs_preserving_fields(&existing, &patch);
+        assert!(merged["models"]["providers"].get("a").is_none());
+        assert_eq!(
+            merged["models"]["providers"]["b"]["models"][0]["id"],
+            json!("m2")
+        );
+        assert!(merged["browser"]["profiles"].get("keep").is_some());
+    }
+
+    #[test]
+    fn model_api_normalization_keeps_real_transport_identity() {
+        assert_eq!(
+            normalize_model_api_type("openai-responses"),
+            "openai-responses"
+        );
+        assert_eq!(
+            normalize_model_api_type("openai-codex-responses"),
+            "openai-chatgpt-responses"
+        );
+        assert_eq!(normalize_model_api_type("ollama"), "ollama");
+        assert_eq!(normalize_model_api_type("future-adapter"), "future-adapter");
+    }
+
+    #[test]
+    fn strip_ui_fields_migrates_retired_api_at_provider_and_model_level() {
+        let cleaned = strip_ui_fields(json!({
+            "models": { "providers": { "legacy": {
+                "api": "openai-codex-responses",
+                "models": [
+                    { "id": "gpt-test", "api": "openai-codex-responses" },
+                    "legacy-string-model"
+                ]
+            }}}
+        }));
+        assert_eq!(
+            cleaned["models"]["providers"]["legacy"]["api"],
+            json!("openai-chatgpt-responses")
+        );
+        assert_eq!(
+            cleaned["models"]["providers"]["legacy"]["models"][0]["api"],
+            json!("openai-chatgpt-responses")
+        );
+        assert_eq!(
+            cleaned["models"]["providers"]["legacy"]["models"][1],
+            json!({ "id": "legacy-string-model", "name": "legacy-string-model" })
+        );
+    }
+
+    #[test]
+    fn verified_writer_round_trips_and_preserves_last_good_backup() {
+        let root = unique_temp_dir("verified-config-write");
+        let path = root.join("openclaw.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, r#"{"models":{"mode":"merge"}}"#).unwrap();
+        let next = json!({
+            "models": { "mode": "merge", "providers": {
+                "custom": { "api": "openai-responses", "models": [{ "id": "gpt-test", "name": "GPT Test" }] }
+            }}
+        });
+
+        write_verified_json_with_backup(&path, &next).unwrap();
+
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let backup: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("openclaw.json.bak")).unwrap())
+                .unwrap();
+        assert_eq!(written, next);
+        assert_eq!(backup["models"]["mode"], json!("merge"));
+        assert!(backup["models"].get("providers").is_none());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_writer_preserves_existing_unix_metadata() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = unique_temp_dir("verified-config-permissions");
+        let path = root.join("openclaw.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, r#"{"before":true}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+
+        write_verified_json_with_backup(&path, &json!({ "after": true })).unwrap();
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.mode() & 0o777, before.mode() & 0o777);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn calibration_reset_inherits_memory_and_security_extensions() {
+        let baseline = json!({
+            "tools": {
+                "profile": "full",
+                "sessions": { "visibility": "all" }
+            }
+        });
+        let seed = json!({
+            "memory": {
+                "qmd": { "rerank": false },
+            },
+            "security": {
+                "installPolicy": {
+                    "enabled": true,
+                    "targets": ["skill", "plugin"]
+                }
+            },
+            "secrets": {
+                "defaults": { "source": "env", "provider": "default" },
+                "providers": {
+                    "vaultfile": {
+                        "source": "file",
+                        "path": "/etc/openclaw/secrets.json"
+                    }
+                }
+            },
+            "tui": {
+                "footer": { "showRemoteHost": true }
+            },
+            "tools": {
+                "toolSearch": { "enabled": true, "mode": "directory" },
+                "web": { "search": { "backend": "parallel" } }
+            }
+        });
+
+        let (next, inherited) = apply_reset_inheritance(baseline, &seed);
+
+        assert!(inherited.contains(&"memory".to_string()));
+        assert!(inherited.contains(&"security".to_string()));
+        assert!(inherited.contains(&"secrets".to_string()));
+        assert!(inherited.contains(&"tui".to_string()));
+        assert!(inherited.contains(&"tools".to_string()));
+        assert_eq!(next["memory"]["qmd"]["rerank"], json!(false));
+        assert_eq!(
+            next["security"]["installPolicy"]["targets"][1],
+            json!("plugin")
+        );
+        assert_eq!(next["tui"]["footer"]["showRemoteHost"], json!(true));
+        assert_eq!(
+            next["secrets"]["providers"]["vaultfile"]["source"],
+            json!("file")
+        );
+        assert_eq!(next["tools"]["profile"], json!("full"));
+        assert_eq!(next["tools"]["toolSearch"]["mode"], json!("directory"));
+        assert_eq!(next["tools"]["web"]["search"]["backend"], json!("parallel"));
+    }
+
+    #[test]
+    fn strip_ui_fields_preserves_auth_profiles_metadata() {
+        let config = json!({
+            "current": "2026.6.11",
+            "auth": {
+                "profiles": {
+                    "bedrock:default": {
+                        "provider": "bedrock",
+                        "mode": "aws-sdk"
+                    }
+                },
+                "order": { "bedrock": ["bedrock:default"] }
+            },
+            "agents": {
+                "profiles": {
+                    "legacy-ui-field": {}
+                },
+                "list": []
+            }
+        });
+
+        let cleaned = strip_ui_fields(config);
+
+        assert!(cleaned.get("current").is_none());
+        assert_eq!(
+            cleaned["auth"]["profiles"]["bedrock:default"]["mode"],
+            json!("aws-sdk")
+        );
+        assert!(cleaned["agents"].get("profiles").is_none());
+    }
+
+    #[test]
+    fn openclaw_8_1_removes_retired_strict_schema_fields_only_for_new_version() {
+        let legacy = json!({
+            "commands": {
+                "ownerDisplay": "raw",
+                "ownerDisplaySecret": "legacy-secret"
+            },
+            "gateway": {
+                "controlUi": { "allowInsecureAuth": true }
+            }
+        });
+
+        let official = strip_retired_openclaw_fields(legacy.clone(), Some("2026.8.1"));
+        assert!(official["commands"].get("ownerDisplay").is_none());
+        assert!(official["commands"].get("ownerDisplaySecret").is_none());
+        assert!(official["gateway"]["controlUi"]
+            .get("allowInsecureAuth")
+            .is_none());
+
+        let chinese = strip_retired_openclaw_fields(legacy.clone(), Some("2026.7.1-zh.2"));
+        assert_eq!(chinese, legacy);
+    }
+
+    #[test]
+    fn partial_gateway_patch_preserves_auth_token() {
+        let existing = json!({
+            "gateway": {
+                "auth": { "token": "secret-new" },
+                "controlUi": { "allowedOrigins": ["http://localhost:3000"] }
+            }
+        });
+        let patch = json!({
+            "gateway": {
+                "controlUi": {
+                    "allowedOrigins": ["http://localhost:3000", "tauri://localhost"]
+                }
+            }
+        });
+
+        let merged = merge_configs_preserving_fields(&existing, &patch);
+
+        assert_eq!(
+            merged.pointer("/gateway/auth/token"),
+            Some(&json!("secret-new"))
+        );
+        let origins = merged
+            .pointer("/gateway/controlUi/allowedOrigins")
+            .and_then(|v| v.as_array())
+            .expect("allowedOrigins");
+        assert!(origins.iter().any(|v| v == "tauri://localhost"));
+    }
+
+    #[test]
+    fn select_calibration_source_prefers_current_over_richer_backup() {
+        let current = json!({
+            "models": { "providers": {} },
+            "gateway": {
+                "auth": { "mode": "token", "token": "secret-current" },
+            }
+        });
+        let backup = json!({
+            "models": {
+                "providers": {
+                    "old": { "type": "openai", "apiKey": "old" }
+                }
+            },
+            "agents": {
+                "defaults": { "workspace": "/tmp/work" },
+                "list": [{ "id": "old-agent" }]
+            },
+            "channels": { "telegram": { "enabled": true } },
+            "gateway": {
+                "auth": { "mode": "token", "token": "secret-backup" },
+                "controlUi": { "allowedOrigins": ["http://localhost:3000"] }
+            }
+        });
+
+        assert!(calibration_richness_score(&backup) > calibration_richness_score(&current));
+        let (source, seed) = select_calibration_source(Some(current.clone()), Some(backup));
+
+        assert_eq!(source, "current");
+        assert_eq!(seed, current);
+    }
+
+    #[test]
+    fn select_calibration_source_uses_backup_when_current_empty() {
+        let backup = json!({
+            "models": {
+                "providers": {
+                    "old": { "type": "openai", "apiKey": "old" }
+                }
+            }
+        });
+
+        let (source, seed) = select_calibration_source(Some(json!({})), Some(backup.clone()));
+
+        assert_eq!(source, "backup");
+        assert_eq!(seed, backup);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_cli_input_rejects_extensionless_openclaw_shim() {
+        let dir = unique_temp_dir("extensionless-openclaw");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bare = dir.join("openclaw");
+        std::fs::write(&bare, "#!/bin/sh\n").unwrap();
+
+        let resolved = resolve_openclaw_cli_input_path(&bare);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            resolved.is_none(),
+            "Windows must not treat extensionless npm shell shims as launchable CLI"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_cli_input_canonicalizes_bare_openclaw_to_cmd() {
+        let dir = unique_temp_dir("openclaw-cmd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bare = dir.join("openclaw");
+        let cmd = dir.join("openclaw.cmd");
+        std::fs::write(&bare, "#!/bin/sh\n").unwrap();
+        std::fs::write(&cmd, "@echo off\r\n").unwrap();
+
+        let resolved = resolve_openclaw_cli_input_path(&bare);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(resolved, Some(cmd));
+    }
+
+    #[test]
+    fn node_requirement_rejects_versions_below_minimum() {
+        assert!(!node_version_satisfies_requirement("v22.17.0", ">=22.19.0"));
+    }
+
+    #[test]
+    fn node_requirement_accepts_minimum_and_newer_major() {
+        assert!(node_version_satisfies_requirement("v22.19.0", ">=22.19.0"));
+        assert!(node_version_satisfies_requirement("v24.0.0", ">=22.19.0"));
+    }
+
+    #[test]
+    fn openclaw_node_requirement_fallback_tracks_runtime_floors() {
+        assert_eq!(fallback_openclaw_node_requirement("2026.6.4"), None);
+        assert_eq!(
+            fallback_openclaw_node_requirement("2026.6.5-zh.1"),
+            Some(">=22.19.0")
+        );
+        assert_eq!(
+            fallback_openclaw_node_requirement("2026.7.1"),
+            Some(">=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0")
+        );
+        assert_eq!(
+            fallback_openclaw_node_requirement("2026.7.1-zh.1"),
+            Some(">=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0")
+        );
+    }
+
+    #[test]
+    fn openclaw_2026_7_1_node_range_rejects_unsupported_gaps() {
+        let requirement = ">=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0";
+        assert!(!node_version_satisfies_requirement("v22.22.2", requirement));
+        assert!(node_version_satisfies_requirement("v22.22.3", requirement));
+        assert!(!node_version_satisfies_requirement("v23.11.1", requirement));
+        assert!(!node_version_satisfies_requirement("v24.14.9", requirement));
+        assert!(node_version_satisfies_requirement("v24.15.0", requirement));
+        assert!(!node_version_satisfies_requirement("v25.8.9", requirement));
+        assert!(node_version_satisfies_requirement("v25.9.0", requirement));
+        assert!(node_version_satisfies_requirement("v33.0.0", requirement));
+    }
+
+    #[test]
+    fn node_requirement_supports_common_or_ranges() {
+        assert!(node_version_satisfies_requirement(
+            "v22.20.0",
+            "^22.19.0 || >=24.0.0"
+        ));
+        assert!(!node_version_satisfies_requirement(
+            "v23.0.0",
+            "^22.19.0 || >=24.0.0"
+        ));
+        assert!(node_version_satisfies_requirement(
+            "v24.1.0",
+            "^22.19.0 || >=24.0.0"
+        ));
+    }
+
+    fn test_portable_ctx(root: &Path) -> crate::commands::portable::PortableContext {
+        crate::commands::portable::PortableContext {
+            root: root.to_path_buf(),
+            data_dir: root.join("data"),
+            panel_config_path: root.join("data").join("clawpanel").join("clawpanel.json"),
+            openclaw_dir: root.join("data").join("openclaw"),
+            hermes_home: root.join("data").join("hermes"),
+            node_dir: None,
+            engines_openclaw_dir: root.join("engines").join("openclaw"),
+            engines_hermes_dir: root.join("engines").join("hermes"),
+            openclaw_cli_path: None,
+            hermes_cli_path: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn standalone_install_dir_portable_stays_inside_root() {
+        let root = unique_temp_dir("portable-install-root");
+        let ctx = test_portable_ctx(&root);
+        let dir = standalone_install_dir_impl(Some(&ctx)).unwrap();
+        assert!(dir.starts_with(&root), "安装目录必须在 portable root 内");
+        assert_eq!(dir, root.join("engines").join("openclaw"));
+    }
+
+    #[test]
+    fn standalone_install_dir_normal_mode_unchanged() {
+        let dir = standalone_install_dir_impl(None);
+        #[cfg(target_os = "windows")]
+        {
+            let expected = std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|d| PathBuf::from(d).join("Programs").join("OpenClaw"));
+            assert_eq!(dir, expected);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let expected = dirs::home_dir().map(|h| h.join(".openclaw-bin"));
+            assert_eq!(dir, expected);
+        }
+    }
+
+    #[test]
+    fn npm_fallback_blocked_in_portable_mode() {
+        // 便携模式：无论当前安装模式如何，auto 均不得降级到 npm 全局安装
+        for mode in ["unknown", "npm", "standalone", "portable"] {
+            assert!(!should_fallback_standalone_to_npm(mode, "auto", true));
+        }
+        // 普通模式原行为不变
+        assert!(should_fallback_standalone_to_npm("npm", "auto", false));
+        assert!(should_fallback_standalone_to_npm("unknown", "auto", false));
+        assert!(!should_fallback_standalone_to_npm(
+            "standalone",
+            "auto",
+            false
+        ));
+        assert!(!should_fallback_standalone_to_npm(
+            "portable", "auto", false
+        ));
+        // 非 auto 方式从不触发降级分支
+        assert!(!should_fallback_standalone_to_npm(
+            "npm",
+            "standalone-r2",
+            false
+        ));
+    }
+
+    #[test]
+    fn standalone_version_uses_recommended_for_portable_without_explicit_version() {
+        assert_eq!(
+            standalone_install_version(None, Some("2026.5.18-zh.1"), "auto", true),
+            "2026.5.18-zh.1"
+        );
+    }
+
+    #[test]
+    fn standalone_version_uses_recommended_for_explicit_standalone_method() {
+        assert_eq!(
+            standalone_install_version(None, Some("2026.5.18-zh.1"), "standalone-r2", false),
+            "2026.5.18-zh.1"
+        );
+        assert_eq!(
+            standalone_install_version(None, Some("2026.5.18-zh.1"), "standalone-github", false),
+            "2026.5.18-zh.1"
+        );
+    }
+
+    #[test]
+    fn standalone_version_keeps_recommended_for_auto_non_portable() {
+        assert_eq!(
+            standalone_install_version(None, Some("2026.5.18-zh.1"), "auto", false),
+            "2026.5.18-zh.1"
+        );
+    }
+
+    #[test]
+    fn standalone_version_keeps_explicit_requested_version() {
+        assert_eq!(
+            standalone_install_version(
+                Some("2026.6.1-zh.1"),
+                Some("2026.5.18-zh.1"),
+                "standalone-r2",
+                true
+            ),
+            "2026.6.1-zh.1"
+        );
+    }
+
+    #[test]
+    fn cli_binding_path_omits_curdir_components() {
+        let path = PathBuf::from(r"U:\ClawPanelPortable\.\engines\openclaw\openclaw.cmd");
+        assert_eq!(
+            path_without_curdir_string(&path),
+            r"U:\ClawPanelPortable\engines\openclaw\openclaw.cmd"
+        );
+    }
+
+    #[test]
+    fn standalone_extract_promotes_nested_dir_over_existing_files() {
+        let dir = unique_temp_dir("standalone-promote");
+        std::fs::create_dir_all(dir.join("openclaw")).unwrap();
+        std::fs::write(dir.join("openclaw.cmd"), b"old").unwrap();
+        std::fs::write(dir.join("VERSION"), b"old").unwrap();
+        let node_bin = if cfg!(windows) { "node.exe" } else { "node" };
+        std::fs::write(dir.join("openclaw").join(node_bin), b"node").unwrap();
+        std::fs::write(dir.join("openclaw").join("openclaw.cmd"), b"new").unwrap();
+        std::fs::write(dir.join("openclaw").join("VERSION"), b"new").unwrap();
+
+        promote_nested_standalone_dir(&dir, node_bin).unwrap();
+
+        assert!(!dir.join("openclaw").exists());
+        assert_eq!(std::fs::read(dir.join("openclaw.cmd")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("VERSION")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_bundled_node_bin_resolves_next_to_cli() {
+        let dir = unique_temp_dir("standalone-bundled-node");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli_path = dir.join("openclaw.cmd");
+        std::fs::write(&cli_path, "@echo off\r\n").unwrap();
+        #[cfg(target_os = "windows")]
+        let node_name = "node.exe";
+        #[cfg(not(target_os = "windows"))]
+        let node_name = "node";
+        let node_bin = dir.join(node_name);
+        std::fs::write(&node_bin, "").unwrap();
+
+        let resolved = standalone_bundled_node_bin(&cli_path.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(resolved, Some(node_bin));
+    }
+
+    #[test]
+    fn unchanged_external_env_reference_does_not_block_unrelated_save() {
+        let previous = json!({
+            "models": { "providers": { "external": {
+                "apiKey": "${CLAWPANEL_TEST_EXTERNAL_ONLY}"
+            } } }
+        });
+        let unchanged = json!({
+            "models": { "providers": { "external": {
+                "apiKey": "${CLAWPANEL_TEST_EXTERNAL_ONLY}"
+            } } },
+            "gateway": { "port": 18789 }
+        });
+        assert!(validate_model_provider_env_refs(&unchanged, Some(&previous)).is_ok());
+
+        let changed = json!({
+            "models": { "providers": { "external": {
+                "apiKey": "${CLAWPANEL_TEST_NEW_MISSING}"
+            } } }
+        });
+        let error = validate_model_provider_env_refs(&changed, Some(&previous)).unwrap_err();
+        assert!(error.contains("CLAWPANEL_TEST_NEW_MISSING"));
+    }
+
+    #[test]
+    fn structured_secret_ref_never_becomes_fake_plaintext() {
+        let missing_env = json!({
+            "source": "env",
+            "provider": "default",
+            "id": "CLAWPANEL_TEST_SECRET_REF_MISSING"
+        });
+        let error = resolve_model_api_key_value(&missing_env).unwrap_err();
+        assert!(error.contains("CLAWPANEL_TEST_SECRET_REF_MISSING"));
+
+        let file_ref = json!({
+            "source": "file",
+            "provider": "default",
+            "id": "providers/openai/apiKey"
+        });
+        let error = resolve_model_api_key_value(&file_ref).unwrap_err();
+        assert!(error.contains("OpenClaw") && error.contains("运行时"));
+    }
+
+    #[test]
+    fn native_config_reload_starts_at_openclaw_2026_7_1() {
+        assert!(!supports_native_config_reload("2026.6.5"));
+        assert!(supports_native_config_reload("2026.7.1"));
+        assert!(supports_native_config_reload("2026.7.1-zh.2"));
+    }
 }

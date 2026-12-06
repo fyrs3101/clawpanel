@@ -17,27 +17,66 @@ function escapeAttr(str) {
 /**
  * 自定义确认弹窗，替代原生 confirm()
  * Tauri WebView 不支持原生 confirm/alert，必须用自定义弹窗
- * @param {string} message 确认消息
- * @returns {Promise<boolean>} 用户选择确认返回 true，取消返回 false
+ *
+ * 入参 message 支持两种：
+ *   1) string                                  —— 旧用法（向后兼容）
+ *   2) { message, impact?, ...options }        —— 结构化致命操作确认：
+ *        - message:     主问题（"删除 Agent 'main'？"）
+ *        - impact:      影响列表 string[]，渲染成 ul（让小白看清楚删了会丢什么）
+ *        - title/confirmText/cancelText/variant: 同 options 同名字段
+ *
+ * @param {string|object} message 确认消息或结构化对象
+ * @param {object} [options]      旧版 options 字段（仍兼容）
+ * @returns {Promise<boolean>}    用户选择确认返回 true，取消返回 false
  */
-export function showConfirm(message) {
+export function showConfirm(message, options = {}) {
+  // 结构化入参：把对象字段合并到 options，message 取其 .message 字段
+  let actualMessage = message
+  let impactList = null
+  if (message && typeof message === 'object') {
+    actualMessage = message.message ?? ''
+    impactList = Array.isArray(message.impact) ? message.impact.filter(Boolean) : null
+    // 对象字段优先于 options 同名字段
+    options = {
+      title: message.title ?? options.title,
+      confirmText: message.confirmText ?? options.confirmText,
+      cancelText: message.cancelText ?? options.cancelText,
+      variant: message.variant ?? options.variant,
+    }
+  }
+
+  const title = options.title || t('common.confirmAction')
+  const confirmText = options.confirmText || t('common.confirm')
+  const cancelText = options.cancelText || t('common.cancel')
+  const variant = options.variant === 'primary' ? 'btn-primary' : 'btn-danger'
+
+  const impactHtml = impactList && impactList.length
+    ? `<ul class="modal-impact-list">${impactList.map(i => `<li>${escapeAttr(i)}</li>`).join('')}</ul>`
+    : ''
+
   return new Promise((resolve) => {
+    const trigger = document.activeElement
     const overlay = document.createElement('div')
     overlay.className = 'modal-overlay'
     overlay.innerHTML = `
-      <div class="modal" style="max-width:400px">
-        <div class="modal-title">${t('common.confirmAction')}</div>
-        <div class="modal-body" style="font-size:var(--font-size-sm);color:var(--text-secondary);white-space:pre-wrap;line-height:1.6">${escapeAttr(message)}</div>
+      <div class="modal" style="max-width:420px">
+        <div class="modal-title">${escapeAttr(title)}</div>
+        <div class="modal-body" style="font-size:var(--font-size-sm);color:var(--text-secondary);white-space:pre-wrap;line-height:1.6">${escapeAttr(actualMessage)}</div>
+        ${impactHtml}
         <div class="modal-actions">
-          <button class="btn btn-secondary btn-sm" data-action="cancel">${t('common.cancel')}</button>
-          <button class="btn btn-danger btn-sm" data-action="confirm">${t('common.confirm')}</button>
+          <button class="btn btn-secondary btn-sm" data-action="cancel">${escapeAttr(cancelText)}</button>
+          <button class="btn ${variant} btn-sm" data-action="confirm">${escapeAttr(confirmText)}</button>
         </div>
       </div>
     `
     document.body.appendChild(overlay)
 
+    let closed = false
     const close = (result) => {
+      if (closed) return
+      closed = true
       overlay.remove()
+      if (trigger?.isConnected && typeof trigger.focus === 'function' && !trigger.disabled) trigger.focus({ preventScroll: true })
       resolve(result)
     }
 
@@ -47,11 +86,28 @@ export function showConfirm(message) {
     overlay.querySelector('[data-action="cancel"]').onclick = () => close(false)
     overlay.querySelector('[data-action="confirm"]').onclick = () => close(true)
     overlay.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); close(true) }
-      else if (e.key === 'Escape') close(false)
+      const cancel = overlay.querySelector('[data-action="cancel"]')
+      const confirm = overlay.querySelector('[data-action="confirm"]')
+      if (e.key === 'Tab') {
+        const target = e.shiftKey ? confirm : cancel
+        const boundary = e.shiftKey ? cancel : confirm
+        if (document.activeElement === boundary || !overlay.contains(document.activeElement)) {
+          e.preventDefault()
+          target.focus()
+        }
+      } else if (e.key === 'Enter') {
+        // 回车遵循当前按钮，不把取消或其他位置解释成危险确认。
+        e.preventDefault()
+        if (document.activeElement === confirm) close(true)
+        else if (document.activeElement === cancel) close(false)
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        close(false)
+      }
     })
-    // 聚焦确认按钮以接收键盘事件
-    overlay.querySelector('[data-action="confirm"]').focus()
+    // 聚焦取消按钮（致命操作默认不要默认聚焦确认）
+    overlay.querySelector('[data-action="cancel"]').focus()
   })
 }
 
@@ -215,21 +271,25 @@ export function showUpgradeModal(title) {
   let _finished = false
   let _taskBar = null
   let _progressLabels = null
+  let _closed = false
 
   // 重新打开弹窗（从任务状态栏点击时）
   function reopenModal() {
+    _closed = false
     if (_taskBar) { _taskBar.remove(); _taskBar = null }
     document.body.appendChild(overlay)
   }
 
   // 关闭弹窗：未完成时显示任务状态栏
   function closeModal() {
+    if (_closed) return
+    _closed = true
     overlay.remove()
     if (!_finished) {
       showTaskBar()
     } else {
       if (_taskBar) { _taskBar.remove(); _taskBar = null }
-      _onClose?.()
+      setTimeout(() => _onClose?.(), 0)
     }
   }
 
@@ -256,6 +316,11 @@ export function showUpgradeModal(title) {
   }
 
   closeBtn.onclick = closeModal
+  closeBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    closeModal()
+  })
   overlay.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeModal()
   })
@@ -305,6 +370,9 @@ export function showUpgradeModal(title) {
         if (span) { span.textContent = msg || t('common.upgradeFailed'); span.style.color = 'var(--error)' }
       }
       closeBtn.focus()
+    },
+    setCloseText(label) {
+      if (label) closeBtn.textContent = label
     },
     onClose(fn) { _onClose = fn },
     destroy() { overlay.remove(); if (_taskBar) { _taskBar.remove(); _taskBar = null } _onClose?.() },

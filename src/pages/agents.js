@@ -4,9 +4,19 @@
  */
 import { api, invalidate } from '../lib/tauri-api.js'
 import { toast } from '../components/toast.js'
+import { humanizeError } from '../lib/humanize-error.js'
 import { showModal, showConfirm } from '../components/modal.js'
 import { CHANNEL_LABELS } from '../lib/channel-labels.js'
 import { t } from '../lib/i18n.js'
+import { listAgentsCompat } from '../lib/api-compat.js'
+import { hasFeature } from '../lib/kernel.js'
+import { termHelpHtml, attachTermTooltips } from '../lib/term-tooltip.js'
+import { agentDefaultMode, findAgentConfig, listAgentConfigs, setAgentDefault } from '../lib/openclaw-agent-roster.js'
+import { gatewayOfficialStatus, isGatewayOfficialAgent, GATEWAY_OFFICIAL_PROVIDER } from '../lib/openclaw-official-provider.js'
+
+function esc(value) {
+  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
 
 export async function render() {
   const page = document.createElement('div')
@@ -20,6 +30,7 @@ export async function render() {
         <p class="page-subhint">${t('agents.detailHint')}</p>
       </div>
       <div class="page-actions">
+        <button class="btn btn-secondary" id="btn-agent-default" disabled>${t('agents.configureDefault')}</button>
         <button class="btn btn-primary" id="btn-add-agent">${t('agents.addAgent')}</button>
       </div>
     </div>
@@ -28,11 +39,12 @@ export async function render() {
     </div>
   `
 
-  const state = { agents: [], bindings: [] }
+  const state = { agents: [], bindings: [], defaultAvailable: false }
   // 非阻塞：先返回 DOM，后台加载数据
   loadAgents(page, state)
 
   page.querySelector('#btn-add-agent').addEventListener('click', () => showAddAgentDialog(page, state))
+  page.querySelector('#btn-agent-default').addEventListener('click', () => showAgentDefaultDialog(page, state))
 
   return page
 }
@@ -56,11 +68,20 @@ async function loadAgents(page, state) {
   renderSkeleton(container)
   try {
     const [agents, config] = await Promise.all([
-      api.listAgents(),
+      listAgentsCompat(),
       api.readOpenclawConfig().catch(() => null),
+      gatewayOfficialStatus().catch(() => null),
     ])
     state.agents = agents
     state.bindings = Array.isArray(config?.bindings) ? config.bindings : []
+    const defaultButton = page.querySelector('#btn-agent-default')
+    // 版本探测可能联网；只影响新增入口，不阻塞原有列表展示。
+    api.getVersionInfo().catch(() => null).then(version => {
+      state.installedVersion = version?.current || ''
+      state.defaultAvailable = !!config && !!agents.length && !!agentDefaultMode(config, state.installedVersion)
+      defaultButton.disabled = !state.defaultAvailable
+      defaultButton.title = defaultButton.disabled ? t('agents.defaultUnsupported') : t('agents.configureDefault')
+    })
     renderAgents(page, state)
 
     // 只在第一次加载时绑定事件（避免重复绑定）
@@ -70,8 +91,56 @@ async function loadAgents(page, state) {
     }
   } catch (e) {
     container.innerHTML = '<div style="color:var(--error);padding:20px">' + t('agents.loadFailed') + ': ' + String(e).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</div>'
-    toast(t('agents.loadListFailed') + ': ' + e, 'error')
+    toast(humanizeError(e, t('agents.loadListFailed')), 'error')
   }
+}
+
+async function showAgentDefaultDialog(page, state) {
+  const button = page.querySelector('#btn-agent-default')
+  button.disabled = true
+  try {
+    invalidate('read_openclaw_config')
+    const config = await api.readOpenclawConfig()
+    const mode = agentDefaultMode(config, state.installedVersion)
+    if (!mode) throw new Error(t('agents.defaultUnsupported'))
+    const agents = listAgentConfigs(config)
+    const selected = mode === 'systemAgent'
+      ? config.agents?.defaults?.systemAgent?.agentId || ''
+      : agents.find(agent => agent.default === true)?.id || agents[0]?.id || ''
+    const sessionOwner = config.agents?.defaults?.sessionStore?.agentId || t('agents.notSet')
+    showModal({
+      title: t(mode === 'systemAgent' ? 'agents.systemDefaultTitle' : 'agents.configureDefault'),
+      fields: [{
+        name: 'agentId', type: 'select', label: t('agentDetail.defaultAgent'), value: selected,
+        options: [
+          { value: '', label: t('agents.notSet') },
+          ...agents.map(agent => ({ value: esc(agent.id), label: esc(agent.id) })),
+        ],
+        hint: mode === 'systemAgent'
+          ? `${t('agents.systemDefaultHint')}<br>${t('agents.sessionStoreOwner')}: <code>${esc(sessionOwner)}</code>`
+          : t('agents.legacyDefaultHint'),
+      }],
+      onConfirm: async ({ agentId }) => {
+        if (!agentId) { toast(t('agents.chooseDefault'), 'warning'); return }
+        button.disabled = true
+        try {
+          // 保存前重新读取，避免用打开弹窗时的旧配置覆盖用户刚改的其它 surface。
+          invalidate('read_openclaw_config')
+          const latest = await api.readOpenclawConfig()
+          if (!findAgentConfig(latest, agentId)) throw new Error(t('agents.defaultTargetMissing'))
+          setAgentDefault(latest, agentId, state.installedVersion)
+          await api.writeOpenclawConfig(latest)
+          invalidate('list_agents')
+          toast(t('agents.defaultSaved'), 'success')
+          await loadAgents(page, state)
+        } catch (error) {
+          toast(humanizeError(error, t('agents.defaultSaveFailed')), 'error')
+        } finally { button.disabled = !state.defaultAvailable }
+      },
+    })
+  } catch (error) {
+    toast(humanizeError(error, t('agents.defaultSaveFailed')), 'error')
+  } finally { button.disabled = !state.defaultAvailable }
 }
 
 /** 为指定 agent 生成绑定渠道的 badge HTML */
@@ -90,15 +159,47 @@ function renderBindingBadges(agentId, bindings) {
   }).join(' ')
 }
 
+/**
+ * 渲染 Agent Runtime 徽章。
+ *
+ * 上游 2026.5.2+ 会在 agents.list 返回 agentRuntime 元数据：
+ *   - { id: 'pi' }     → 默认 Pi runtime（最常用，蓝色徽章）
+ *   - { id: 'codex' }  → OpenAI Codex CLI runtime（紫色徽章）
+ *   - { id: '其他' }   → 显示原始 id（灰色徽章）
+ *
+ * 老内核不会调用本函数（被 hasFeature('agents.runtime') 门控）。
+ */
+function _renderRuntimeBadge(runtime) {
+  const id = (runtime && typeof runtime === 'object' ? runtime.id : runtime) || 'pi'
+  const map = {
+    pi: { label: 'Pi', cls: 'badge-info' },
+    codex: { label: 'Codex CLI', cls: 'badge-purple' },
+  }
+  const meta = map[id] || { label: id, cls: 'badge-neutral' }
+  return `<span class="badge ${meta.cls}" title="agentRuntime.id = ${id}">${meta.label}</span>`
+}
+
 function renderAgents(page, state) {
   const container = page.querySelector('#agents-list')
   if (!state.agents.length) {
-    container.innerHTML = `<div style="color:var(--text-tertiary);padding:20px;text-align:center">${t('agents.noAgents')}</div>`
+    container.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-icon">🤖</div>
+        <div class="empty-title">${t('agents.noAgents')}</div>
+        <div class="empty-desc">${t('common.emptyGetStartedHint')}</div>
+        <div class="empty-cta"><button class="btn btn-primary" data-empty-cta="add-agent">${t('agents.addAgent')}</button></div>
+      </div>
+    `
+    container.querySelector('[data-empty-cta="add-agent"]')?.addEventListener('click', () => {
+      page.querySelector('#btn-add-agent')?.click()
+    })
     return
   }
 
   container.innerHTML = state.agents.map(a => {
-    const isDefault = a.isDefault || a.id === 'main'
+    const isDefault = a.isDefault === true
+    const managed = isGatewayOfficialAgent(a)
+    const isProtected = isDefault || a.id === 'main' || managed
     const name = a.identityName ? a.identityName.split(',')[0].trim() : t('agents.noDesc')
     return `
       <div class="agent-card" data-id="${a.id}">
@@ -109,9 +210,8 @@ function renderAgents(page, state) {
           </div>
           <div class="agent-card-actions">
             <button class="btn btn-sm btn-primary" data-action="detail" data-id="${a.id}">${t('agents.detail')}</button>
-            <button class="btn btn-sm btn-secondary" data-action="backup" data-id="${a.id}">${t('agents.backup')}</button>
-            <button class="btn btn-sm btn-secondary" data-action="edit" data-id="${a.id}">${t('agents.edit')}</button>
-            ${!isDefault ? `<button class="btn btn-sm btn-danger" data-action="delete" data-id="${a.id}">${t('agents.delete')}</button>` : ''}
+            ${managed ? `<a class="btn btn-sm btn-secondary" href="#/models">${t('platform.gatewayOfficial.title')}</a>` : `<button class="btn btn-sm btn-secondary" data-action="backup" data-id="${a.id}">${t('agents.backup')}</button><button class="btn btn-sm btn-secondary" data-action="edit" data-id="${a.id}">${t('agents.edit')}</button>`}
+            ${!isProtected ? `<button class="btn btn-sm btn-danger" data-action="delete" data-id="${a.id}">${t('agents.delete')}</button>` : ''}
           </div>
         </div>
         <div class="agent-card-body">
@@ -127,6 +227,11 @@ function renderAgents(page, state) {
             <span class="agent-info-label">${t('agents.labelWorkspace')}</span>
             <span class="agent-info-value" style="font-family:var(--font-mono);font-size:var(--font-size-xs)">${a.workspace || t('agents.notSet')}</span>
           </div>
+          ${hasFeature('agents.runtime') ? `
+          <div class="agent-info-row">
+            <span class="agent-info-label">${t('agents.labelRuntime')}</span>
+            <span class="agent-info-value">${_renderRuntimeBadge(a.agentRuntime)}</span>
+          </div>` : ''}
           <div class="agent-info-row">
             <span class="agent-info-label">${t('agents.labelBindings')}</span>
             <span class="agent-info-value">${renderBindingBadges(a.id, state.bindings)}</span>
@@ -144,6 +249,7 @@ function attachAgentEvents(page, state) {
     if (btn) {
       const action = btn.dataset.action
       const id = btn.dataset.id
+      if (['edit', 'delete', 'backup'].includes(action) && isGatewayOfficialAgent(state.agents.find(agent => agent.id === id))) return
       if (action === 'detail') location.hash = `#/agent-detail?id=${encodeURIComponent(id)}`
       else if (action === 'edit') showEditAgentDialog(page, state, id)
       else if (action === 'delete') await deleteAgent(page, state, id)
@@ -166,6 +272,7 @@ async function showAddAgentDialog(page, state) {
     const config = await api.readOpenclawConfig()
     const providers = config?.models?.providers || {}
     for (const [pk, pv] of Object.entries(providers)) {
+      if (pk === GATEWAY_OFFICIAL_PROVIDER) continue
       for (const m of (pv.models || [])) {
         const id = typeof m === 'string' ? m : m.id
         if (id) models.push({ value: `${pk}/${id}`, label: `${pk}/${id}` })
@@ -178,6 +285,7 @@ async function showAddAgentDialog(page, state) {
     return
   }
 
+  setTimeout(() => attachTermTooltips(document.body), 0)
   showModal({
     title: t('agents.addTitle'),
     fields: [
@@ -185,7 +293,7 @@ async function showAddAgentDialog(page, state) {
       { name: 'name', label: t('agents.agentName'), value: '', placeholder: t('agents.agentNamePlaceholder') },
       { name: 'emoji', label: t('agents.agentEmoji'), value: '', placeholder: t('agents.agentEmojiPlaceholder') },
       { name: 'model', label: t('agents.agentModel'), type: 'select', value: models[0]?.value || '', options: models },
-      { name: 'workspace', label: t('agents.agentWorkspace'), value: '', placeholder: t('agents.agentWorkspacePlaceholder') },
+      { name: 'workspace', label: t('agents.agentWorkspace') + termHelpHtml('workspace'), value: '', placeholder: t('agents.agentWorkspacePlaceholder') },
     ],
     onConfirm: async (result) => {
       const id = (result.id || '').trim()
@@ -214,7 +322,7 @@ async function showAddAgentDialog(page, state) {
         invalidate('list_agents')
         await loadAgents(page, state)
       } catch (e) {
-        toast(t('agents.createFailed') + ': ' + e, 'error')
+        toast(humanizeError(e, t('agents.createFailed')), 'error')
       }
     }
   })
@@ -222,7 +330,7 @@ async function showAddAgentDialog(page, state) {
 
 async function showEditAgentDialog(page, state, id) {
   const agent = state.agents.find(a => a.id === id)
-  if (!agent) return
+  if (!agent || isGatewayOfficialAgent(agent)) return
 
   const name = agent.identityName ? agent.identityName.split(',')[0].trim() : ''
 
@@ -232,6 +340,7 @@ async function showEditAgentDialog(page, state, id) {
     const config = await api.readOpenclawConfig()
     const providers = config?.models?.providers || {}
     for (const [pk, pv] of Object.entries(providers)) {
+      if (pk === GATEWAY_OFFICIAL_PROVIDER) continue
       for (const m of (pv.models || [])) {
         const mid = typeof m === 'string' ? m : m.id
         if (mid) models.push({ value: `${pk}/${mid}`, label: `${pk}/${mid}` })
@@ -295,14 +404,26 @@ async function showEditAgentDialog(page, state, id) {
         toast(t('agents.updated'), 'success')
       } catch (e) {
         console.error('[Agent编辑] 保存失败:', e)
-        toast(t('agents.updateFailed') + ': ' + e, 'error')
+        toast(humanizeError(e, t('agents.updateFailed')), 'error')
       }
     }
   })
 }
 
 async function deleteAgent(page, state, id) {
-  const yes = await showConfirm(t('agents.confirmDelete', { id }))
+  // 计算关联渠道绑定数（小白看清楚删了会丢什么）
+  const linkedBindings = (state.bindings || []).filter(b => (b.agentId || 'main') === id).length
+  const impact = [t('agents.deleteImpactConfig')]
+  if (linkedBindings > 0) {
+    impact.unshift(t('agents.deleteImpactBindings', { n: linkedBindings }))
+  }
+  const yes = await showConfirm({
+    title: t('agents.deleteConfirmTitle'),
+    message: t('agents.confirmDelete', { id }),
+    impact,
+    confirmText: t('agents.deleteConfirmBtn'),
+    cancelText: t('agents.deleteCancelBtn'),
+  })
   if (!yes) return
 
   try {
@@ -310,7 +431,7 @@ async function deleteAgent(page, state, id) {
     toast(t('agents.deleted'), 'success')
     await loadAgents(page, state)
   } catch (e) {
-    toast(t('agents.deleteFailed') + ': ' + e, 'error')
+    toast(humanizeError(e, t('agents.deleteFailed')), 'error')
   }
 }
 
@@ -325,6 +446,6 @@ async function backupAgent(id) {
     } catch { /* fallback */ }
     toast(t('agents.backupDone', { file: zipPath.split('/').pop() }), 'success')
   } catch (e) {
-    toast(t('agents.backupFailed') + ': ' + e, 'error')
+    toast(humanizeError(e, t('agents.backupFailed')), 'error')
   }
 }

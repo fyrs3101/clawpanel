@@ -4,9 +4,15 @@
  * 状态机: detect → install → configure → gateway → complete
  */
 import { t } from '../../../lib/i18n.js'
-import { api, invalidate } from '../../../lib/tauri-api.js'
-import { PROVIDER_PRESETS } from '../../../lib/model-presets.js'
+import { api, invalidate, isTauriRuntime } from '../../../lib/tauri-api.js'
+import { toast } from '../../../components/toast.js'
 import { getActiveEngine } from '../../../lib/engine-manager.js'
+import {
+  loadHermesProviders,
+  groupProviders,
+  inferProviderByBaseUrl,
+  findProviderById,
+} from '../lib/providers.js'
 
 // SVG 图标
 const ICONS = {
@@ -20,12 +26,30 @@ const ICONS = {
 
 // 核心安装不带 extras，后续可在管理页面按需安装
 
-// Hermes 使用 OpenAI 兼容接口，过滤出兼容的服务商
-const HERMES_PROVIDERS = PROVIDER_PRESETS.filter(p => !p.hidden)
+// Provider 数据 — 首次 render 前异步加载
+let hermesProviders = []
+let hermesGroups = { apiKeyIntl: [], apiKeyCn: [], aggregators: [], oauth: [], externalProc: [], custom: [] }
+
+const HERMES_SETUP_PHASES = ['detect', 'install', 'configure', 'gateway', 'complete']
+
+export function resolveHermesSetupPhase(target, stored, installed) {
+  if (!HERMES_SETUP_PHASES.includes(target) || !HERMES_SETUP_PHASES.includes(stored) || stored === 'complete') return target
+  if (HERMES_SETUP_PHASES.indexOf(stored) <= HERMES_SETUP_PHASES.indexOf(target)) return target
+  if (stored !== 'install' && !installed) return target
+  return stored
+}
+
+export async function probeAndCommitHermesGateway(apiClient, url) {
+  const health = await apiClient.hermesProbeGateway(url)
+  if (!health || health.ok === false) throw new Error('Gateway health check failed')
+  await apiClient.hermesSetGatewayUrl(url)
+  return health
+}
 
 export function render() {
   const el = document.createElement('div')
   el.className = 'page'
+  el.dataset.engine = 'hermes'
 
   // 状态
   let phase = 'detect' // detect | install | configure | gateway | complete
@@ -38,8 +62,20 @@ export function render() {
   let customGatewayUrl = 'http://127.0.0.1:8642'
   let progress = 0
   let unlisten = null
+  // 检测完成后待跳转的目标阶段；有环境警告时不自动跳，等用户确认
+  let detectDone = false
+  let detectTarget = 'install'
+  // 网络与镜像偏好（panelConfig.pypiMirror / gitMirror），安装时持久化
+  let mirrorPrefs = null
+  let mirrorOpen = false
+
+  const PHASE_STORE_KEY = 'hermes-setup-phase'
+  let storedPhase = null
+  try { storedPhase = sessionStorage.getItem(PHASE_STORE_KEY) } catch (_) {}
 
   function draw() {
+    // 记录进行到的阶段：中途关闭后重开可从这里继续（检测结果允许时）
+    try { sessionStorage.setItem(PHASE_STORE_KEY, phase) } catch (_) {}
     el.innerHTML = `
       <div class="page-header">
         <h1>Hermes Agent</h1>
@@ -52,12 +88,6 @@ export function render() {
         ${phase === 'configure' ? renderConfigure() : ''}
         ${phase === 'gateway' ? renderGateway() : ''}
         ${phase === 'complete' ? renderComplete() : ''}
-        <div style="margin-top:16px;text-align:right">
-          <a href="https://hermes-agent.nousresearch.com/docs/getting-started/installation/" target="_blank" rel="noopener"
-             style="font-size:13px;color:var(--accent);text-decoration:none">
-            ${t('engine.hermesSetupDocLink')} →
-          </a>
-        </div>
       </div>`
     bind()
   }
@@ -65,11 +95,11 @@ export function render() {
   // --- 阶段指示器 ---
   function renderPhaseIndicator() {
     const phases = [
-      { id: 'detect', label: '检测' },
-      { id: 'install', label: '安装' },
-      { id: 'configure', label: '配置' },
-      { id: 'gateway', label: '启动' },
-      { id: 'complete', label: '完成' },
+      { id: 'detect', label: t('engine.hermesPhaseDetect') },
+      { id: 'install', label: t('engine.hermesPhaseInstall') },
+      { id: 'configure', label: t('engine.hermesPhaseConfigure') },
+      { id: 'gateway', label: t('engine.hermesPhaseGateway') },
+      { id: 'complete', label: t('engine.hermesPhaseComplete') },
     ]
     const idx = phases.findIndex(p => p.id === phase)
     return `<div class="hermes-phases">${phases.map((p, i) => {
@@ -122,10 +152,19 @@ export function render() {
         }
       }
     }
+    // 检测完成但存在环境警告 → 不自动跳转，显示结果并等用户确认继续
+    const continueBlock = detectDone ? `
+      <div style="margin-top:16px">
+        <div style="font-size:12px;color:var(--text-tertiary);margin-bottom:10px">${t('engine.detectHasWarnings')}</div>
+        <button class="btn btn-primary hermes-detect-continue">${t('engine.detectContinue')}</button>
+      </div>
+    ` : ''
+
     return `<div class="card" style="margin-bottom:16px">
       <div class="card-body" style="padding:24px">
         <p style="color:var(--text-secondary);line-height:1.7;margin:0 0 16px">${t('engine.hermesSetupIntro')}</p>
         <div class="hermes-detect-list">${rows.join('')}</div>
+        ${continueBlock}
       </div>
     </div>`
   }
@@ -219,6 +258,7 @@ export function render() {
         ${modeSwitch}
         ${errorBlock}
         ${progressBlock}
+        ${renderMirrorBox()}
         <div style="display:flex;gap:10px;align-items:center;margin-top:16px">
           <button class="btn btn-primary hermes-install-btn" ${btnDisabled}>${installError ? `${ICONS.rocket} ${t('engine.retryBtn')}` : btnText}</button>
         </div>
@@ -226,21 +266,58 @@ export function render() {
     </div>`
   }
 
+  // 网络与镜像折叠区：国内用户下载依赖失败/慢的第一解法，选择后随安装持久化
+  const PYPI_MIRRORS = [
+    { value: '', labelKey: 'engine.installPypiOfficial' },
+    { value: 'https://pypi.tuna.tsinghua.edu.cn/simple', labelKey: 'engine.installPypiTuna' },
+    { value: 'https://mirrors.aliyun.com/pypi/simple/', labelKey: 'engine.installPypiAliyun' },
+    { value: 'custom', labelKey: 'engine.installPypiCustomOpt' },
+  ]
+
+  function renderMirrorBox() {
+    const saved = mirrorPrefs?.pypiMirror || ''
+    const isPreset = PYPI_MIRRORS.some(m => m.value === saved && m.value !== 'custom')
+    const selectValue = saved === '' ? '' : (isPreset ? saved : 'custom')
+    return `
+      <details id="hm-mirror-box" ${mirrorOpen ? 'open' : ''} style="margin-top:14px;border:1px solid var(--border-primary);border-radius:var(--radius-md,8px);padding:10px 14px;background:var(--bg-tertiary)">
+        <summary style="cursor:pointer;font-size:13px;color:var(--text-secondary);user-select:none">${t('engine.installNetworkTitle')}</summary>
+        <div style="display:grid;gap:10px;margin-top:12px">
+          <label class="hermes-field">
+            <span>${t('engine.installPypiMirror')}</span>
+            <select id="hm-pypi-mirror" class="input">
+              ${PYPI_MIRRORS.map(m => `<option value="${m.value}" ${m.value === selectValue ? 'selected' : ''}>${t(m.labelKey)}</option>`).join('')}
+            </select>
+          </label>
+          <label class="hermes-field" id="hm-pypi-custom-row" style="display:${selectValue === 'custom' ? '' : 'none'}">
+            <span>${t('engine.installPypiCustomLabel')}</span>
+            <input type="text" id="hm-pypi-custom" class="input" placeholder="https://mirror.example.com/simple" value="${selectValue === 'custom' ? esc(saved) : ''}">
+          </label>
+          <label class="hermes-field">
+            <span>${t('engine.installGitMirror')}</span>
+            <input type="text" id="hm-git-mirror" class="input" placeholder="https://ghproxy.com/" value="${esc(mirrorPrefs?.gitMirror || '')}">
+          </label>
+          <div style="font-size:11px;color:var(--text-tertiary);line-height:1.6">${t('engine.installNetworkHint')}</div>
+        </div>
+      </details>`
+  }
+
   // --- 配置阶段 ---
   function renderConfigure() {
-    const presetBtns = HERMES_PROVIDERS.map(p =>
-      `<button class="btn btn-sm btn-secondary hermes-preset-btn" data-key="${p.key}" data-url="${p.baseUrl}" data-api="${p.api}" style="font-size:12px;padding:3px 10px;margin:0 6px 6px 0">${p.label}${p.badge ? ` <span style="font-size:9px;background:var(--accent);color:#fff;padding:1px 4px;border-radius:6px;margin-left:3px">${p.badge}</span>` : ''}</button>`
-    ).join('')
+    const presetBtns = renderGroupedProviderButtons()
 
     return `<div class="card" style="margin-bottom:16px">
       <div class="card-body" style="padding:24px">
         <h3 style="margin:0 0 4px;font-size:16px">${t('engine.configTitle')}</h3>
-        <p style="color:var(--text-secondary);margin:0 0 20px;font-size:13px">${t('engine.configDesc')}</p>
+        <p style="color:var(--text-secondary);margin:0 0 12px;font-size:13px">${t('engine.configDesc')}</p>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:20px;padding:8px 12px;background:var(--bg-tertiary);border-radius:var(--radius-md,8px);font-size:12px;color:var(--text-secondary)">
+          <span>${t('engine.configChannelsGuide')}</span>
+          <button class="btn btn-sm btn-secondary hermes-goto-channels" type="button" style="white-space:nowrap;flex-shrink:0">${t('engine.configChannelsGuideBtn')}</button>
+        </div>
 
         <div class="hermes-form">
           <div class="hermes-field">
             <span>${t('engine.configProvider')}</span>
-            <div style="display:flex;flex-wrap:wrap">${presetBtns}</div>
+            ${presetBtns}
             <div id="hm-preset-detail" style="display:none;margin-top:6px;padding:8px 12px;background:var(--bg-tertiary);border-radius:var(--radius-md,8px);font-size:12px"></div>
           </div>
           <label class="hermes-field">
@@ -253,6 +330,7 @@ export function render() {
               <input type="password" id="hm-apikey" class="input" placeholder="sk-..." autocomplete="off" style="flex:1">
               <button class="btn btn-sm btn-secondary hermes-fetch-models" style="white-space:nowrap;flex-shrink:0">${t('engine.configFetchModels')}</button>
             </div>
+            <div style="font-size:11px;color:var(--text-tertiary);margin-top:4px">${t('engine.configKeyVerifyHint')}</div>
           </div>
           <div id="hm-fetch-result" style="font-size:12px;min-height:16px;margin:-6px 0 2px"></div>
           <div class="hermes-field">
@@ -264,6 +342,7 @@ export function render() {
           </div>
         </div>
 
+        <div id="hm-config-error" style="display:none;margin-top:14px;padding:10px 14px;background:var(--error-bg, #fef2f2);border:1px solid var(--error, #ef4444);border-radius:var(--radius-sm,6px);color:var(--error, #ef4444);font-size:13px;line-height:1.5;word-break:break-all"></div>
         <div style="display:flex;gap:10px;margin-top:20px">
           <button class="btn btn-primary hermes-config-save">${t('engine.configSaveBtn')}</button>
           <button class="btn-text hermes-config-skip">${t('engine.configSkipBtn')}</button>
@@ -328,6 +407,20 @@ export function render() {
         }
       })
     })
+    // 检测页「继续」按钮（有环境警告时不自动跳转）
+    el.querySelector('.hermes-detect-continue')?.addEventListener('click', () => {
+      phase = detectTarget
+      draw()
+    })
+    // 网络与镜像折叠区
+    const mirrorBox = el.querySelector('#hm-mirror-box')
+    if (mirrorBox) {
+      mirrorBox.addEventListener('toggle', () => { mirrorOpen = mirrorBox.open })
+      el.querySelector('#hm-pypi-mirror')?.addEventListener('change', (e) => {
+        const customRow = el.querySelector('#hm-pypi-custom-row')
+        if (customRow) customRow.style.display = e.target.value === 'custom' ? '' : 'none'
+      })
+    }
     // 安装按钮（本地模式）
     el.querySelector('.hermes-install-btn')?.addEventListener('click', doInstall)
     // 自定义连接按钮
@@ -340,14 +433,18 @@ export function render() {
         // 高亮选中
         el.querySelectorAll('.hermes-preset-btn').forEach(b => b.style.opacity = '0.5')
         btn.style.opacity = '1'
-        // 显示服务商详情
-        const preset = HERMES_PROVIDERS.find(p => p.key === btn.dataset.key)
+        // 显示服务商详情（展示 authType + models 预览）
+        const preset = findProviderById(hermesProviders, btn.dataset.key)
         const detailEl = el.querySelector('#hm-preset-detail')
         if (detailEl && preset) {
-          let html = preset.desc ? `<div style="color:var(--text-secondary);line-height:1.5">${preset.desc}</div>` : ''
-          if (preset.site) html += `<a href="${preset.site}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:11px;margin-top:3px;display:inline-block">→ ${preset.label} 官网</a>`
-          detailEl.innerHTML = html
-          detailEl.style.display = html ? 'block' : 'none'
+          const envLine = preset.apiKeyEnvVars && preset.apiKeyEnvVars.length
+            ? `<div style="color:var(--text-tertiary);font-size:11px;margin-top:2px">写入 <code>${preset.apiKeyEnvVars[0]}</code></div>`
+            : ''
+          const modelsPreview = preset.models && preset.models.length
+            ? `<div style="color:var(--text-tertiary);font-size:11px;margin-top:2px">${preset.models.length} 个已知模型</div>`
+            : '<div style="color:var(--text-tertiary);font-size:11px;margin-top:2px">聚合路由：请自行指定模型</div>'
+          detailEl.innerHTML = `<div style="color:var(--text-secondary);line-height:1.5">${preset.name}</div>${envLine}${modelsPreview}`
+          detailEl.style.display = 'block'
         }
       })
     })
@@ -370,6 +467,10 @@ export function render() {
     document.addEventListener('click', (e) => {
       const dd = el.querySelector('#hm-model-dropdown')
       if (dd && !e.target.closest('.hermes-field')) dd.style.display = 'none'
+    })
+    // 前往模型渠道页（可在渠道页统一维护后同步回 Hermes）
+    el.querySelector('.hermes-goto-channels')?.addEventListener('click', () => {
+      window.location.hash = '#/model-channels'
     })
     // 配置保存
     el.querySelector('.hermes-config-save')?.addEventListener('click', doSaveConfig)
@@ -394,6 +495,7 @@ export function render() {
   // --- 检测流程 ---
   async function detect() {
     phase = 'detect'
+    detectDone = false
     draw()
     try {
       invalidate('check_hermes', 'check_python')
@@ -401,22 +503,34 @@ export function render() {
       pyInfo = py
       hermesInfo = hm
 
-      draw()
+      // 计算目标阶段
+      let target
+      if (hm.installed && hm.gatewayRunning) target = 'complete'
+      else if (hm.installed && hm.configExists) target = 'gateway'
+      else if (hm.installed) target = 'configure'
+      else target = 'install'
 
-      // 自动跳转到最合适的阶段（不自动离开向导，让用户可以查看和回退每一步）
-      await new Promise(r => setTimeout(r, 800))
-      if (hm.installed && hm.gatewayRunning) {
-        phase = 'complete'
-      } else if (hm.installed && hm.configExists) {
-        phase = 'gateway'
-      } else if (hm.installed) {
-        phase = 'configure'
-      } else {
-        phase = 'install'
+      // 恢复上次进行到的阶段：中途关闭后重开不必从头再走
+      // （仅在前提一致时生效：configure/gateway 需要已安装）
+      target = resolveHermesSetupPhase(target, storedPhase, hm.installed)
+
+      // 环境有警告（Python 版本、Git 缺失等）且尚未安装 → 停在检测页
+      // 展示结果，等用户确认后再继续，避免 800ms 后自动跳走看不清问题
+      const envWarnings = !hm.installed && py
+        && (!py.installed || py.versionOk === false || !py.hasGit || !py.hasUv)
+      detectTarget = target
+      if (envWarnings) {
+        detectDone = true
+        draw()
+        return
       }
+
+      draw()
+      await new Promise(r => setTimeout(r, 500))
+      phase = target
       draw()
     } catch (e) {
-      logs.push(`检测错误: ${e}`)
+      logs.push(`[detect error] ${e?.message || e}`)
       phase = 'install'
       draw()
     }
@@ -436,12 +550,7 @@ export function render() {
     draw()
 
     try {
-      // 保存 Gateway URL
-      await api.hermesSetGatewayUrl(url)
-
-      // 测试连接
-      const health = await api.hermesHealthCheck()
-      if (!health) throw new Error(t('engine.installCustomNoResponse'))
+      await probeAndCommitHermesGateway(api, url)
 
       installing = false
       customGatewayUrl = url
@@ -457,14 +566,36 @@ export function render() {
 
   // --- 安装流程 ---
   async function doInstall() {
+    if (installing) return
+    const pypiSel = el.querySelector('#hm-pypi-mirror')
+    const pypiMirror = pypiSel?.value === 'custom'
+      ? (el.querySelector('#hm-pypi-custom')?.value?.trim() || '')
+      : (pypiSel?.value || '')
+    const gitMirror = el.querySelector('#hm-git-mirror')?.value?.trim() || ''
     installing = true
     installError = null
     progress = 0
     logs = []
     draw()
 
-    // 监听事件（Tauri 模式下有 hermes-install-log/progress 事件）
+    // 持久化镜像偏好（后端安装命令读取 panelConfig.pypiMirror / gitMirror）
     try {
+      if (pypiSel) {
+        if (pypiMirror !== (mirrorPrefs?.pypiMirror || '') || gitMirror !== (mirrorPrefs?.gitMirror || '')) {
+          const cfg = (await api.readPanelConfig()) || {}
+          cfg.pypiMirror = pypiMirror
+          cfg.gitMirror = gitMirror
+          await api.writePanelConfig(cfg)
+          mirrorPrefs = { pypiMirror, gitMirror }
+        }
+      }
+    } catch (e) {
+      console.warn('[hermes/setup] 保存镜像偏好失败（不阻塞安装）:', e)
+    }
+
+    // 监听安装事件；Web 模式跳过桌面事件监听。
+    try {
+      if (!isTauriRuntime()) throw new Error('skip-listen-in-web-mode')
       const { listen } = await import('@tauri-apps/api/event')
       const u1 = await listen('hermes-install-log', (e) => {
         const line = String(e.payload)
@@ -533,9 +664,13 @@ export function render() {
       // 移除常见尾部路径
       base = base.replace(/\/(chat\/completions|completions|responses|messages|models)\/?$/, '')
 
-      // 判断 API 类型（大部分是 OpenAI 兼容）
-      const matched = HERMES_PROVIDERS.find(p => baseUrl === p.baseUrl)
-      const apiType = matched?.api || 'openai-completions'
+      // 判断 API 类型：按 provider transport 推断，fallback 到 openai 兼容
+      const matched = inferProviderByBaseUrl(hermesProviders, baseUrl)
+      let apiType = 'openai-completions'
+      if (matched) {
+        if (matched.transport === 'anthropic_messages') apiType = 'anthropic-messages'
+        else if (matched.transport === 'google_gemini') apiType = 'google-generative-ai'
+      }
 
       let models = []
 
@@ -598,12 +733,22 @@ export function render() {
     const baseUrl = el.querySelector('#hm-baseurl')?.value?.trim()
     const apiKey = el.querySelector('#hm-apikey')?.value?.trim()
     const model = el.querySelector('#hm-model')?.value?.trim()
-    // 从 baseUrl 推断 provider key
-    const matched = HERMES_PROVIDERS.find(p => baseUrl && p.baseUrl === baseUrl)
-    const provider = matched?.key || 'openai'
+    // 从 baseUrl 推断 provider id；推不出来时用 'custom'，让后端按通用 OpenAI 兼容处理
+    const matched = inferProviderByBaseUrl(hermesProviders, baseUrl)
+    const provider = matched?.id || 'custom'
 
+    // 错误统一用内联面板展示（与安装步一致），toast 一闪而过容易错过
+    const showConfigError = (msg) => {
+      const errEl = el.querySelector('#hm-config-error')
+      if (errEl) {
+        errEl.textContent = msg
+        errEl.style.display = 'block'
+      } else {
+        toast(msg, 'error')
+      }
+    }
     if (!apiKey) {
-      alert('请输入 API Key')
+      showConfigError(t('engine.configApiKeyRequired'))
       return
     }
     try {
@@ -611,7 +756,8 @@ export function render() {
       phase = 'gateway'
       await refreshHermes()
     } catch (e) {
-      alert(`配置保存失败: ${e}`)
+      const msg = String(e?.message || e).replace(/^Error:\s*/, '')
+      showConfigError(`${t('engine.configSaveFailed')}: ${msg}`)
     }
   }
 
@@ -632,7 +778,7 @@ export function render() {
         errEl.textContent = msg || t('engine.gatewayStartFailed')
         errEl.style.display = 'block'
       } else {
-        alert(msg || t('engine.gatewayStartFailed'))
+        toast(msg || t('engine.gatewayStartFailed'), 'error')
       }
     } finally {
       gwStarting = false
@@ -655,8 +801,78 @@ export function render() {
     draw()
   }
 
-  // 启动检测
-  detect()
+  // 启动检测前先加载 provider registry 与镜像偏好，然后启动检测
+  ;(async () => {
+    try {
+      hermesProviders = await loadHermesProviders()
+      hermesGroups = groupProviders(hermesProviders)
+    } catch (err) {
+      console.warn('[hermes/setup] failed to load providers:', err)
+    }
+    try {
+      const cfg = await api.readPanelConfig()
+      mirrorPrefs = {
+        pypiMirror: String(cfg?.pypiMirror || '').trim(),
+        gitMirror: String(cfg?.gitMirror || '').trim(),
+      }
+      // 已配置过镜像 → 默认展开折叠区，让用户看到当前生效的镜像
+      if (mirrorPrefs.pypiMirror || mirrorPrefs.gitMirror) mirrorOpen = true
+    } catch (_) {}
+    detect()
+  })()
 
   return el
+}
+
+// ============================================================================
+// Helper: render the grouped provider buttons shown in renderConfigure()
+// ============================================================================
+
+function renderGroupedProviderButtons() {
+  if (!hermesProviders.length) {
+    return `<div style="padding:10px 12px;background:var(--bg-tertiary);border-radius:var(--radius-sm,6px);color:var(--text-secondary);font-size:12px;line-height:1.6">
+      ${t('engine.hermesProvidersLoadFallback')}
+    </div>`
+  }
+
+  const sectionStyle = 'margin-top:6px'
+  const titleStyle = 'font-size:11px;color:var(--text-tertiary);margin:4px 0 4px;font-weight:500;letter-spacing:0.3px'
+  const rowStyle = 'display:flex;flex-wrap:wrap'
+
+  const btn = (p) => {
+    const envHint = p.apiKeyEnvVars && p.apiKeyEnvVars.length
+      ? ` title="${p.apiKeyEnvVars[0]}"`
+      : ''
+    return `<button class="btn btn-sm btn-secondary hermes-preset-btn"
+      data-key="${p.id}"
+      data-url="${p.baseUrl}"
+      data-api="${p.transport === 'anthropic_messages' ? 'anthropic-messages' : p.transport === 'google_gemini' ? 'google-generative-ai' : 'openai-completions'}"${envHint}
+      style="font-size:12px;padding:3px 10px;margin:0 6px 6px 0">${p.name}</button>`
+  }
+
+  const parts = []
+
+  if (hermesGroups.apiKeyIntl.length) {
+    parts.push(`<div style="${sectionStyle}"><div style="${titleStyle}">${t('engine.hermesProviderGroupIntl')}</div><div style="${rowStyle}">${hermesGroups.apiKeyIntl.map(btn).join('')}</div></div>`)
+  }
+  if (hermesGroups.apiKeyCn.length) {
+    parts.push(`<div style="${sectionStyle}"><div style="${titleStyle}">${t('engine.hermesProviderGroupCn')}</div><div style="${rowStyle}">${hermesGroups.apiKeyCn.map(btn).join('')}</div></div>`)
+  }
+  if (hermesGroups.aggregators.length) {
+    parts.push(`<div style="${sectionStyle}"><div style="${titleStyle}">${t('engine.hermesProviderGroupAggregator')}</div><div style="${rowStyle}">${hermesGroups.aggregators.map(btn).join('')}</div></div>`)
+  }
+  if (hermesGroups.externalProc.length) {
+    const externalItems = hermesGroups.externalProc.map(p =>
+      `<div style="font-size:11px;color:var(--text-tertiary);margin-right:10px"><code>${p.name}</code>：${p.cliAuthHint || t('engine.hermesProviderExternalHint')}</div>`
+    ).join('')
+    parts.push(`<div style="${sectionStyle}"><div style="${titleStyle}">${t('engine.hermesProviderGroupExternal')}</div><div style="display:flex;flex-wrap:wrap;gap:4px 0">${externalItems}</div></div>`)
+  }
+  if (hermesGroups.oauth.length) {
+    const oauthItems = hermesGroups.oauth.map(p =>
+      `<div style="font-size:11px;color:var(--text-tertiary);margin-right:10px"><code>${p.name}</code>：${t('engine.hermesProviderOAuthRunHint') || '需运行'} <code>${p.cliAuthHint}</code></div>`
+    ).join('')
+    parts.push(`<div style="${sectionStyle}"><div style="${titleStyle}">${t('engine.hermesProviderGroupOAuth')}</div><div style="display:flex;flex-wrap:wrap;gap:4px 0">${oauthItems}</div></div>`)
+  }
+
+  return parts.join('')
 }

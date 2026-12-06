@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Panneau de gestion OpenClaw & Hermes Agent avec Assistant IA intégré — Gestion multi-moteur de frameworks IA
+  Panneau multi-moteur d'agents IA avec Assistant IA intégré — OpenClaw, Hermes, DSH, OpenCode et Pi
 </p>
 
 <p align="center">
@@ -25,34 +25,23 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel Showcase">
+  <img src="docs/feature-showcase.gif" width="800" alt="Démonstration de configuration des modèles ClawPanel">
 </p>
 
-ClawPanel est un panneau de gestion visuel supportant plusieurs frameworks d'agents IA, actuellement avec un double support pour [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation) et [Hermes Agent](https://github.com/nousresearch/hermes-agent). Il intègre un **assistant IA intelligent** qui vous aide à installer, diagnostiquer automatiquement les configurations, résoudre les problèmes et corriger les erreurs. 8 outils + 4 modes + Q&A interactif — facile à gérer pour débutants et experts.
+ClawPanel est un panneau visuel pour plusieurs frameworks d'agents IA : [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) et [Pi](https://github.com/earendil-works/pi) en version expérimentale. Il intègre un **assistant IA intelligent** pour installer, diagnostiquer les configurations et résoudre les problèmes.
 
-> 🌐 **Site web** : [claw.qt.cool](https://claw.qt.cool/) | 📦 **Télécharger** : [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **Site web** : [claw.qt.cool](https://claw.qt.cool/) | 📦 **Télécharger** : [Centre de téléchargement officiel](https://claw.qt.cool/download) | Secours : [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
 
-### 🎁 QingchenCloud AI API
+### 🌐 Compte du site et modèles officiels
 
-> Plateforme interne de tests techniques, ouverte à certains utilisateurs. Connectez-vous quotidiennement pour gagner des crédits.
-
-<p align="center">
-  <a href="https://gpt.qt.cool"><img src="https://img.shields.io/badge/🔑 QingchenCloud AI-gpt.qt.cool-6366f1?style=for-the-badge" alt="QingchenCloud AI"></a>
-</p>
-
-- **Crédits de connexion quotidienne** — Connexion quotidienne + invitation d'amis pour gagner des crédits de test
-- **API compatible OpenAI** — Intégration transparente avec OpenClaw
-- **Politique de ressources** — Limitation de débit + plafond de requêtes, file d'attente possible aux heures de pointe
-- **Disponibilité des modèles** — Modèles/APIs selon l'affichage réel de la page, rotation de versions possible
-
-> ⚠️ **Conformité** : Uniquement pour les tests techniques. L'utilisation illégale ou le contournement des mécanismes de sécurité sont interdits. Gardez votre API Key en sécurité. Les règles sont soumises aux dernières politiques de la plateforme.
+[claw.qt.cool](https://claw.qt.cool) est le site officiel de ClawPanel. En connectant votre compte du site, vous pouvez utiliser les **modèles officiels** dans l’assistant intégré et chaque moteur sans fournir votre propre clé API. Les crédits, l’usage et les récompenses de parrainage sont gérés sur le site. Vos clés et la configuration locale restent indépendantes et permutables à tout moment ; vous pouvez aussi ignorer la connexion et continuer avec votre propre clé.
 
 ### 🔥 Support cartes de développement / Appareils embarqués
 
 - **Orange Pi / Raspberry Pi / RK3588** — `npm run serve` pour exécuter
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — Détection automatique d'architecture
-- Sans Rust / Tauri / GUI — **seulement Node.js 18+**
+- Sans Rust / Tauri / GUI. Le Web de base nécessite **Node.js 18+** ; pour valider tous les moteurs, Node.js 24.16.0+ (24.x) est recommandé. OpenClaw est vérifié selon son exigence `engines.node`.
 
 ## Communauté
 
@@ -60,6 +49,8 @@ Une communauté de développeurs et d'enthousiastes passionnés par les agents I
 
 <p align="center">
   <a href="https://discord.gg/U9AttmsNHh"><strong>Discord</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://t.me/clawpanel"><strong>Telegram</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qingchencloud/clawpanel/discussions"><strong>Discussions</strong></a>
   &nbsp;·&nbsp;
@@ -69,7 +60,7 @@ Une communauté de développeurs et d'enthousiastes passionnés par les agents I
 ## Fonctionnalités
 
 - **🤖 Assistant IA (Nouveau)** — Assistant IA intégré, 4 modes + 8 outils + Q&A interactif
-- **🧩 Architecture multi-moteur** — Support OpenClaw et Hermes Agent en double moteur, commutation libre, gestion indépendante
+- **🧩 Architecture multi-moteur** — Support d'OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode et Pi expérimental, avec commutation libre et gestion indépendante
 - **🤖 Chat Hermes Agent** — Interface de chat Hermes Agent intégrée, visualisation des appels d'outils, accès aux fichiers, streaming SSE
 - **🖼️ Reconnaissance d'images** — Collez des captures d'écran ou glissez des images, l'IA analyse automatiquement
 - **Tableau de bord** — Vue d'ensemble du système, surveillance des services en temps réel
@@ -84,13 +75,12 @@ Une communauté de développeurs et d'enthousiastes passionnés par les agents I
 - **Tâches planifiées** — Exécution planifiée par Cron, livraison multicanal
 - **Visionneuse de logs** — Logs en temps réel multi-sources et recherche par mots-clés
 - **Gestion de la mémoire** — Voir/éditer les fichiers mémoire, export ZIP, changement d'Agent
-- **QingchenCloud AI API** — Plateforme de tests interne, compatible OpenAI
 - **Outils d'extension** — Gestion de tunnels cftunnel, surveillance ClawApp
 - **À propos** — Informations de version, liens communautaires, projets associés
 
 ## Télécharger et installer
 
-Rendez-vous sur [Releases](https://github.com/qingchencloud/clawpanel/releases/latest) pour la dernière version :
+Rendez-vous sur le [centre de téléchargement officiel](https://claw.qt.cool/download) pour la dernière version. GitHub Releases reste disponible en secours :
 
 | Plateforme | Installateur |
 |-----------|-------------|
@@ -110,11 +100,11 @@ curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/script
 ```bash
 docker run -d --name clawpanel --restart unless-stopped \
   -p 1420:1420 -v clawpanel-data:/root/.openclaw \
-  node:22-slim \
+  node:24.16.0-slim \
   sh -c "apt-get update && apt-get install -y git && \
-    npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com && \
+    npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com && \
     git clone https://github.com/qingchencloud/clawpanel.git /app && \
-    cd /app && npm install && npm run build && npm run serve"
+    cd /app && npm ci && npm run build && npm run serve"
 ```
 
 ## Démarrage rapide

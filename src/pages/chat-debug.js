@@ -212,7 +212,11 @@ async function runScan(page) {
 
     // 5. WebSocket 连接
     const wsOk = wsClient.connected && wsClient.gatewayReady
-    items.push({ label: 'WebSocket', ok: wsOk, detail: wsOk ? (wsClient.serverVersion ? `Gateway ${wsClient.serverVersion}` : t('chatDebug.connected')) : t('chatDebug.scanWsDown') })
+    const proto = wsOk ? wsClient.negotiatedProtocol : null
+    const wsDetail = wsOk
+      ? `${wsClient.serverVersion ? `Gateway ${wsClient.serverVersion}` : t('chatDebug.connected')}${proto ? ` · ${t('services.protocolBadge', { proto })}` : ''}`
+      : t('chatDebug.scanWsDown')
+    items.push({ label: 'WebSocket', ok: wsOk, detail: wsDetail })
     if (!wsOk && gwRunning) fixable = true
 
     // 6. Token 配置
@@ -387,8 +391,11 @@ async function testWebSocketAdv(page) {
     const port = config?.gateway?.port || 18789
     const rawToken = config?.gateway?.auth?.token
     const token = (typeof rawToken === 'string') ? rawToken : ''
+    const rawPassword = config?.gateway?.auth?.password
+    const password = (typeof rawPassword === 'string') ? rawPassword : ''
     const wsHost = isTauriRuntime() ? `127.0.0.1:${port}` : location.host
-    const url = `ws://${wsHost}/ws?token=${encodeURIComponent(token)}`
+    const wsScheme = location.protocol === 'https:' ? 'wss' : 'ws'
+    const url = `${wsScheme}://${wsHost}/ws?token=${encodeURIComponent(token)}`
     log(`→ ${url}`)
 
     const ws = new WebSocket(url)
@@ -398,7 +405,12 @@ async function testWebSocketAdv(page) {
         const msg = JSON.parse(evt.data)
         log('← ' + JSON.stringify(msg, null, 2))
         if (msg.type === 'event' && msg.event === 'connect.challenge') {
-          api.createConnectFrame(msg.payload?.nonce || '', token).then(frame => {
+          api.createConnectFrame(
+            msg.payload?.nonce || '',
+            token,
+            password,
+            msg.payload?.ts,
+          ).then(frame => {
             ws.send(JSON.stringify(frame))
             log('→ connect frame sent')
           }).catch(e => log('❌ frame: ' + e))

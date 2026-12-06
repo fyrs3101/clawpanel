@@ -1,8 +1,9 @@
 import { defineConfig } from 'vite'
-import { devApiPlugin } from './scripts/dev-api.js'
+import { devApiPlugin, readJsonFileRelaxed } from './scripts/dev-api.js'
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
+import { gatewayWebSocketUpstreamHeaders } from './scripts/gateway-ws-proxy.js'
 
 // 读取 package.json 版本号，构建时注入前端
 const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
@@ -13,7 +14,7 @@ let gatewayPort = 18789
 try {
   const cfgPath = path.join(homedir(), '.openclaw', 'openclaw.json')
   if (fs.existsSync(cfgPath)) {
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    const cfg = readJsonFileRelaxed(cfgPath)
     // 端口必须 > 0 且 < 65536
     const port = cfg?.gateway?.port
     if (port && typeof port === 'number' && port > 0 && port < 65536) {
@@ -32,9 +33,17 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   clearScreen: false,
+  // 仅扫描应用入口，避免临时验收/归档 HTML 拖慢首次依赖预构建。
+  optimizeDeps: {
+    entries: ['index.html'],
+  },
   server: {
     port: 1420,
     strictPort: true,
+    // Windows 为大批归档文件注册 fs.watch 会阻塞 HTTP；源码仍保留 HMR。
+    watch: {
+      ignored: ['**/.tmp*/**', '**/.worktrees/**', '**/output/**', '**/src-tauri/**'],
+    },
     proxy: {
       '/ws': {
         target: `ws://127.0.0.1:${gatewayPort}`,
@@ -43,6 +52,10 @@ export default defineConfig({
         timeout: 30000,
         configure: (proxy, options) => {
           proxy.on('proxyReqWs', (proxyReq, req, socket) => {
+            const upstreamHeaders = gatewayWebSocketUpstreamHeaders(req.headers, gatewayPort)
+            for (const [name, value] of Object.entries(upstreamHeaders)) {
+              proxyReq.setHeader(name, value)
+            }
             socket.setTimeout(30000)
             socket.on('timeout', () => {
               console.warn('[vite/ws] WebSocket 超时，关闭连接')

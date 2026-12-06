@@ -2,7 +2,7 @@
  * 关于页面
  * 版本信息、项目链接、相关项目、系统环境
  */
-import { api } from '../lib/tauri-api.js'
+import { api, safeTauriListen, isTauriRuntime, openExternalUrl } from '../lib/tauri-api.js'
 import { toast } from '../components/toast.js'
 import { showUpgradeModal, showConfirm, showContentModal } from '../components/modal.js'
 import { setUpgrading } from '../lib/app-state.js'
@@ -53,17 +53,63 @@ export async function render() {
     </div>
   `
 
-  if (getActiveEngineId() === 'hermes') {
+  const activeEngineId = getActiveEngineId()
+
+  if (activeEngineId === 'xintian') {
+    // 心甜Claw 是产品宣传入口，不展示 OpenClaw/Hermes 的版本、安装路径与社群信息
+    loadXintianData(page)
+  } else if (activeEngineId === 'hermes') {
     loadHermesData(page)
   } else {
     loadData(page)
   }
-  renderCommunity(page)
+
+  // 社群二维码是 OpenClaw 专属渠道，对 xintian 用户不相关
+  if (activeEngineId === 'xintian') {
+    page.querySelector('#community-section')?.closest('.config-section')?.remove()
+  } else {
+    renderCommunity(page)
+  }
+
   renderProjects(page)
   renderContribute(page)
   renderLinks(page)
   renderCompany(page)
   return page
+}
+
+/**
+ * 心甜Claw 模式下的 about 页面：只展示 ClawPanel 自身版本 + 产品卡片，
+ * 不涉及 OpenClaw 的版本切换与安装路径。
+ */
+async function loadXintianData(page) {
+  const cards = page.querySelector('#version-cards')
+  const panelVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0'
+  const panelUpdateHtml = `<span style="color:var(--text-tertiary)">${t('about.checkingUpdate')}</span>`
+  checkNewVersion(cards, panelVersion)
+
+  cards.innerHTML = `
+    <div class="stat-card">
+      <div class="stat-card-header"><span class="stat-card-label">ClawPanel</span></div>
+      <div class="stat-card-value">${panelVersion}</div>
+      <div class="stat-card-meta" id="panel-update-meta" style="display:flex;align-items:center;gap:8px">${panelUpdateHtml}</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-card-header"><span class="stat-card-label">心甜Claw</span></div>
+      <div class="stat-card-value" style="font-size:var(--font-size-md)">Windows / macOS / Linux</div>
+      <div class="stat-card-meta" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <a class="btn btn-primary btn-sm" href="https://xtclaw.xtnet.cc/download" target="_blank" rel="noopener" style="padding:2px 8px;font-size:var(--font-size-xs)">${t('engine.xtCtaDownloadWin')}</a>
+        <a class="btn btn-secondary btn-sm" href="https://xtclaw.xtnet.cc/" target="_blank" rel="noopener" style="padding:2px 8px;font-size:var(--font-size-xs)">${t('engine.xtCtaVisitSite')}</a>
+      </div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-card-header"><span class="stat-card-label">${t('about.sectionLinks')}</span></div>
+      <div class="stat-card-value" style="font-size:var(--font-size-md)">xtclaw.xtnet.cc</div>
+      <div class="stat-card-meta">
+        <a href="https://xtclaw.xtnet.cc/articles" target="_blank" rel="noopener" style="color:var(--accent)">${t('engine.xtFootSupport')}</a>
+      </div>
+    </div>
+  `
 }
 
 async function loadHermesData(page) {
@@ -108,8 +154,7 @@ async function loadHermesData(page) {
           ${!installed ? `<a class="btn btn-primary btn-sm" href="#/h/setup" style="${btnSm}">${t('about.hermesSetup')}</a>` : ''}
           ${installed ? `
             <button class="btn btn-secondary btn-sm" id="btn-hermes-config" style="${btnSm}">${t('about.hermesConfig')}</button>
-            <button class="btn btn-secondary btn-sm" id="btn-hermes-upgrade" style="${btnSm}">${t('about.hermesUpgrade')}</button>
-            <button class="btn btn-danger btn-sm" id="btn-hermes-uninstall" style="${btnSm}">${t('about.hermesUninstall')}</button>
+            <button class="btn btn-primary btn-sm" id="btn-hermes-services" style="${btnSm}">${t('engine.hermesServicesTitle')}</button>
           ` : ''}
         </div>
       </div>
@@ -152,6 +197,10 @@ async function loadHermesData(page) {
         }
       })
 
+      cards.querySelector('#btn-hermes-services')?.addEventListener('click', () => {
+        window.location.hash = '#/h/services'
+      })
+
       // --- 升级模态框（带实时日志） ---
       cards.querySelector('#btn-hermes-upgrade')?.addEventListener('click', async () => {
         const confirmed = await showConfirm(t('about.hermesUpgradeConfirm'))
@@ -168,8 +217,7 @@ async function loadHermesData(page) {
 
         let unlisten = null
         try {
-          const { listen } = await import('@tauri-apps/api/event')
-          unlisten = await listen('hermes-install-log', (e) => {
+          unlisten = await safeTauriListen('hermes-install-log', (e) => {
             modal.appendLog(String(e.payload))
           })
         } catch (_) {}
@@ -267,7 +315,8 @@ async function loadData(page) {
                  <button class="btn btn-primary btn-sm" id="btn-apply-recommended" style="${btnSm}">${t('about.switchToRecommended')}</button>`
               : `<span style="color:var(--success)">${t('about.isRecommended')}</span>`)
             : ''}
-          ${version.latest_update_available && version.latest ? `<span style="color:var(--text-tertiary)">${t('about.latestUpstream', { ver: version.latest })}</span>` : ''}
+          ${version.latest_update_available && version.latest ? `<span style="color:var(--text-tertiary)">${t('about.latestUpstream', { ver: version.latest })}</span>
+             <button class="btn btn-primary btn-sm" id="btn-apply-latest" style="${btnSm}">${t('about.switchToLatest')}</button>` : ''}
           <button class="btn btn-${isInstalled ? 'secondary' : 'primary'} btn-sm" id="btn-version-mgmt" style="${btnSm}">
             ${isInstalled ? t('about.switchVersion') : t('about.installOpenclaw')}
           </button>
@@ -287,6 +336,10 @@ async function loadData(page) {
     const applyRecommendedBtn = cards.querySelector('#btn-apply-recommended')
     if (applyRecommendedBtn && version.recommended) {
       applyRecommendedBtn.onclick = () => doInstall(page, aheadOfRecommended ? t('about.rollbackToRecommendedStable') : t('about.switchToRecommendedStable'), version.source, version.recommended)
+    }
+    const applyLatestBtn = cards.querySelector('#btn-apply-latest')
+    if (applyLatestBtn && version.latest) {
+      applyLatestBtn.onclick = () => doInstall(page, t('about.switchToLatestVersion'), version.source, version.latest)
     }
 
     // 版本管理 / 安装
@@ -539,6 +592,7 @@ async function doInstall(page, title, source, version) {
       unlistenDone = await listen('upgrade-done', (e) => {
         cleanup()
         modal.setDone(typeof e.payload === 'string' ? e.payload : t('about.operationDone'))
+        loadData(page)
       })
 
       unlistenError = await listen('upgrade-error', async (e) => {
@@ -564,6 +618,8 @@ async function doInstall(page, title, source, version) {
       const msg = await api.upgradeOpenclaw(source, version)
       modal.setDone(typeof msg === 'string' ? msg : (msg?.message || t('about.operationDone')))
       cleanup()
+      window.dispatchEvent(new CustomEvent('openclaw:runtime-changed'))
+      loadData(page)
     }
   } catch (e) {
     cleanup()
@@ -576,53 +632,138 @@ async function doInstall(page, title, source, version) {
   }
 }
 
+function escapeAttr(value) {
+  return String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+function safeExternalHref(raw, fallback = 'https://claw.qt.cool') {
+  try {
+    const url = new URL(String(raw || '').trim() || fallback, 'https://claw.qt.cool')
+    const host = url.hostname.toLowerCase()
+    if (host === 'claw.qt.cool') {
+      url.protocol = 'https:'
+      return url.toString()
+    }
+    if ((host === 'github.com' || host === 'api.github.com') && url.protocol === 'https:') {
+      return url.toString()
+    }
+  } catch {}
+  return fallback
+}
+
+function formatBytes(value, fallback = '') {
+  const size = Number(value)
+  if (!Number.isFinite(size) || size <= 0) return fallback
+  const units = ['B', 'KB', 'MB', 'GB']
+  let next = size
+  let unit = 0
+  while (next >= 1024 && unit < units.length - 1) {
+    next /= 1024
+    unit += 1
+  }
+  return `${next >= 10 || unit === 0 ? next.toFixed(0) : next.toFixed(1)} ${units[unit]}`
+}
+
+function formatInstallerSummary(asset) {
+  if (!asset || typeof asset !== 'object') return ''
+  const name = asset.name || t('about.downloadFullInstaller')
+  const size = asset.sizeText || formatBytes(asset.size)
+  const meta = [
+    [asset.platform, asset.arch].filter(Boolean).join('/'),
+    asset.fileType ? String(asset.fileType).toUpperCase() : '',
+    size,
+  ].filter(Boolean).join(' · ')
+  return meta ? `${name} (${meta})` : name
+}
+
+function renderPanelUpdateMeta({ statusHtml, installerSummary, websiteDownloadUrl, githubFallbackUrl }) {
+  return `
+    <div class="panel-update-status">${statusHtml}</div>
+    ${installerSummary ? `<div class="panel-update-installer">${escapeAttr(installerSummary)}</div>` : ''}
+    <div class="panel-update-actions">
+      <button class="btn btn-secondary btn-sm" type="button" data-panel-update-details>${t('about.viewUpdateDetails')}</button>
+      <a class="btn btn-primary btn-sm" href="${escapeAttr(websiteDownloadUrl)}" target="_blank" rel="noopener">${t('about.downloadRecommendedInstaller')}</a>
+      <a class="btn btn-secondary btn-sm" href="${escapeAttr(githubFallbackUrl)}" target="_blank" rel="noopener">${t('about.downloadFromGitHub')}</a>
+    </div>
+  `
+}
+
+function bindPanelUpdateDetails(meta, detail) {
+  meta.querySelector('[data-panel-update-details]')?.addEventListener('click', () => {
+    window.dispatchEvent(new CustomEvent('clawpanel:show-installer-update', {
+      detail: { ...detail, force: true },
+    }))
+  })
+}
+
 async function checkNewVersion(cards, panelVersion) {
   const el = () => cards.querySelector('#panel-update-meta')
-  const btnSm = 'padding:2px 8px;font-size:var(--font-size-xs)'
 
-  // 尝试获取 Tauri 二进制版本，检测「假更新」：
-  // 前端通过热更新升级到 v0.13.0，但 Tauri 二进制仍是 v0.9.9
+  // Tauri 二进制版本才是完整安装包版本；前端版本可能来自历史热更新目录。
   let binaryVersion = panelVersion
   try {
     const { getVersion } = await import('@tauri-apps/api/app')
     binaryVersion = await getVersion()
   } catch {}
 
-  // 前端版本 > 二进制版本 = 热更新导致版本不一致
+  // 前端版本 > 二进制版本时，提醒用户用完整安装包覆盖到真实新版本。
   const isFakeUpdate = binaryVersion !== panelVersion && compareVersions(panelVersion, binaryVersion) > 0
 
   try {
     const info = await api.checkPanelUpdate()
     const meta = el()
     if (!meta) return
+    meta.classList.add('panel-update-meta')
+    meta.removeAttribute('style')
 
     const latest = info?.latest || ''
+    const recommendedAsset = info?.recommendedAsset || null
+    const installerSummary = formatInstallerSummary(recommendedAsset)
+    const websiteDownloadUrl = safeExternalHref(info?.recommendedAsset?.downloadUrl || info?.downloadUrl)
+    const githubFallbackUrl = info?.source === 'site'
+      ? 'https://github.com/qingchencloud/clawpanel/releases'
+      : safeExternalHref(info?.url, 'https://github.com/qingchencloud/clawpanel/releases')
     // 用二进制版本（真实应用版本）做比较，避免假更新导致误判为「已是最新」
     const effectiveVersion = isFakeUpdate ? binaryVersion : panelVersion
 
     if (isFakeUpdate) {
-      meta.innerHTML = `
-        <span style="color:var(--warning)">⚠️ ${t('about.versionMismatch', { frontend: panelVersion, binary: binaryVersion })}</span>
-        <span style="color:var(--text-tertiary);font-size:var(--font-size-xs)">${t('about.hotUpdateDeprecated')}</span>
-        <a class="btn btn-primary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener" style="${btnSm}">${t('about.downloadFullInstaller')}</a>
-        <a class="btn btn-secondary btn-sm" href="${info.url || 'https://github.com/qingchencloud/clawpanel/releases'}" target="_blank" rel="noopener" style="${btnSm}">${t('about.downloadFromGitHub')}</a>
-      `
+      meta.innerHTML = renderPanelUpdateMeta({
+        statusHtml: `<span class="panel-update-warning">⚠️ ${t('about.versionMismatch', { frontend: panelVersion, binary: binaryVersion })}</span><span>${t('about.installerOnlyUpdateHint')}</span>`,
+        installerSummary,
+        websiteDownloadUrl,
+        githubFallbackUrl,
+      })
+      bindPanelUpdateDetails(meta, { panelInfo: info, latest, installedVersion: binaryVersion })
     } else if (latest && latest !== effectiveVersion && compareVersions(latest, effectiveVersion) > 0) {
-      meta.innerHTML = `
-        <span style="color:var(--accent)">${t('about.newVersionAvailable', { version: latest })}</span>
-        <a class="btn btn-primary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener" style="${btnSm}">${t('about.downloadFromWebsite')}</a>
-        <a class="btn btn-secondary btn-sm" href="${info.url || 'https://github.com/qingchencloud/clawpanel/releases'}" target="_blank" rel="noopener" style="${btnSm}">${t('about.downloadFromGitHub')}</a>
-      `
+      meta.innerHTML = renderPanelUpdateMeta({
+        statusHtml: `<span class="panel-update-new">${t('about.newVersionAvailable', { version: latest })}</span>`,
+        installerSummary,
+        websiteDownloadUrl,
+        githubFallbackUrl,
+      })
+      bindPanelUpdateDetails(meta, { panelInfo: info, latest, installedVersion: binaryVersion })
     } else {
       meta.innerHTML = `<span style="color:var(--success)">${t('about.upToDate')}</span>`
     }
   } catch (err) {
     const meta = el()
     if (!meta) return
+    meta.classList.add('panel-update-meta')
+    meta.removeAttribute('style')
     if (isFakeUpdate) {
-      meta.innerHTML = `<span style="color:var(--warning)">⚠️ ${t('about.versionMismatch', { frontend: panelVersion, binary: binaryVersion })}</span> <a class="btn btn-primary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener" style="${btnSm}">${t('about.downloadFullInstaller')}</a>`
+      meta.innerHTML = `
+        <div class="panel-update-status"><span class="panel-update-warning">⚠️ ${t('about.versionMismatch', { frontend: panelVersion, binary: binaryVersion })}</span></div>
+        <div class="panel-update-actions">
+          <a class="btn btn-primary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener">${t('about.downloadFullInstaller')}</a>
+        </div>
+      `
     } else {
-      meta.innerHTML = `<span style="color:var(--text-tertiary)">${t('about.checkUpdateFailed')}</span> <a class="btn btn-secondary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener" style="${btnSm}">${t('about.goToWebsite')}</a>`
+      meta.innerHTML = `
+        <div class="panel-update-status"><span>${t('about.checkUpdateFailed')}</span></div>
+        <div class="panel-update-actions">
+          <a class="btn btn-secondary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener">${t('about.goToWebsite')}</a>
+        </div>
+      `
     }
   }
 }
@@ -659,12 +800,19 @@ function renderCommunity(page) {
         <img src="https://qt.cool/c/feishu/qr.png" alt="${t('about.feishuGroup')}" style="width:140px;height:140px;border-radius:var(--radius-md);border:1px solid var(--border-primary);object-fit:contain;background:#fff">
         <div style="font-size:var(--font-size-sm);margin-top:8px;color:var(--text-secondary)">${t('about.feishuGroup')}</div>
       </div>
+      <div style="text-align:center">
+        <a href="https://t.me/+rjRE3PgVL9tmOGZk" target="_blank" rel="noopener noreferrer" data-telegram-invite="qr" style="display:inline-block">
+          <img src="/images/ClawPanel-Telegram.png" alt="${t('about.telegramGroup')}" style="display:block;width:140px;height:140px;border-radius:var(--radius-md);border:1px solid var(--border-primary);object-fit:contain;background:#fff">
+        </a>
+        <div style="font-size:var(--font-size-sm);margin-top:8px;color:var(--text-secondary)">${t('about.telegramGroup')}</div>
+      </div>
       <div style="flex:1;min-width:200px;display:flex;flex-direction:column;gap:8px;padding-top:4px">
         <div style="font-size:var(--font-size-sm);color:var(--text-secondary)">${t('about.communityWelcome')}</div>
         <div style="font-size:var(--font-size-sm);color:var(--text-secondary);font-style:italic">${t('about.communityWelcomeIntl')}</div>
         <div style="font-size:var(--font-size-sm);color:var(--text-secondary);margin-top:4px">${t('about.communityDesc')}</div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px">
           <a class="btn btn-sm" href="https://discord.gg/U9AttmsNHh" target="_blank" rel="noopener" style="background:#5865F2;color:#fff;display:inline-flex;align-items:center;gap:4px;border:none">${icon('message-circle', 14)} ${t('about.joinDiscord')}</a>
+          <a class="btn btn-primary btn-sm" href="https://t.me/+rjRE3PgVL9tmOGZk" target="_blank" rel="noopener noreferrer" data-telegram-invite="button">${icon('send', 14)} ${t('about.joinTelegram')}</a>
           <a class="btn btn-primary btn-sm" href="https://qt.cool/c/OpenClaw" target="_blank" rel="noopener">${t('about.joinQQ')}</a>
           <a class="btn btn-primary btn-sm" href="https://qt.cool/c/OpenClawWx" target="_blank" rel="noopener">${t('about.joinWechat')}</a>
           <a class="btn btn-primary btn-sm" href="https://qt.cool/c/OpenClawDY" target="_blank" rel="noopener">${t('about.joinDouyin')}</a>
@@ -677,6 +825,18 @@ function renderCommunity(page) {
       </div>
     </div>
   `
+  // Web保留普通anchor；桌面明确交给系统浏览器，不依赖target=_blank的webview行为。
+  el.querySelectorAll('[data-telegram-invite]').forEach(link => {
+    link.addEventListener('click', async event => {
+      if (!isTauriRuntime()) return
+      event.preventDefault()
+      try {
+        await openExternalUrl(link.href)
+      } catch (error) {
+        toast(t('about.telegramOpenFailed') + ': ' + (error.message || String(error)), 'error')
+      }
+    })
+  })
 }
 
 const PROJECTS = [

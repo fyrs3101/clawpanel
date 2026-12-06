@@ -2,12 +2,30 @@
  * 模型配置页面
  * 服务商管理 + 模型增删改查 + 主模型选择
  */
-import { api } from '../lib/tauri-api.js'
+import { api, isTauriRuntime } from '../lib/tauri-api.js'
+import { GATEWAY_OFFICIAL_PROVIDER } from '../lib/openclaw-official-provider.js'
 import { toast } from '../components/toast.js'
+import { humanizeError } from '../lib/humanize-error.js'
 import { showModal, showConfirm } from '../components/modal.js'
 import { icon, statusIcon } from '../lib/icons.js'
-import { API_TYPES, PROVIDER_PRESETS, QTCOOL, MODEL_PRESETS, fetchQtcoolModels } from '../lib/model-presets.js'
+import {
+  API_TYPES,
+  PROVIDER_PRESETS,
+  MODEL_PRESETS,
+  isSupportedModelApiType,
+  modelApiTypeOptions,
+  normalizeModelApiType,
+} from '../lib/model-presets.js'
 import { t } from '../lib/i18n.js'
+import { scheduleGatewayRestart, fireRestartNow, cancelPendingRestart, onRestartState } from '../lib/gateway-restart-queue.js'
+import { termHelpHtml, attachTermTooltips } from '../lib/term-tooltip.js'
+import { syncExplicitModelPolicyAllow } from '../lib/openclaw-model-policy.js'
+
+// HTML 转义，防止错误信息中的特殊字符破坏页面或被注入
+function escapeHtml(str) {
+  if (str == null) return ''
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
 
 export async function render() {
   const page = document.createElement('div')
@@ -20,32 +38,15 @@ export async function render() {
     </div>
     <div class="config-actions">
       <button class="btn btn-primary btn-sm" id="btn-add-provider">${t('models.addProvider')}</button>
+      <button class="btn btn-secondary btn-sm" id="btn-import-client">${t('models.importClientConfigs')}</button>
       <button class="btn btn-secondary btn-sm" id="btn-undo" disabled>${t('models.undo')}</button>
     </div>
     <div class="form-hint" style="margin-bottom:var(--space-md)">
       ${t('models.providerHint')}
     </div>
-    <div id="qtcool-promo" style="margin-bottom:var(--space-md);border-radius:var(--radius-lg);border:1px solid var(--border-primary);border-left:3px solid var(--primary);background:var(--bg-secondary);padding:16px 20px">
-      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px;margin-bottom:12px">
-        <div style="flex:1;min-width:200px">
-          <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
-            <span style="font-weight:700;font-size:var(--font-size-base);color:var(--text-primary)">${icon('zap', 15)} ${t('models.qtcoolName')}</span>
-            <span style="font-size:10px;background:var(--primary);color:#fff;padding:1px 7px;border-radius:8px">${t('models.qtcoolRecommend')}</span>
-          </div>
-          <div style="font-size:var(--font-size-xs);color:var(--text-secondary);line-height:1.5">
-            ${t('models.qtcoolDesc')}
-            <a href="${QTCOOL.site}" target="_blank" style="color:var(--primary);text-decoration:none">${t('models.qtcoolMore')}</a>
-          </div>
-        </div>
-        <a href="${QTCOOL.checkinUrl}" target="_blank" class="btn btn-primary btn-sm">${icon('gift', 12)} ${t('models.qtcoolCheckin')}</a>
-      </div>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <input class="form-input" id="qtcool-apikey" placeholder="${t('models.qtcoolKeyPlaceholder')}" style="font-size:12px;padding:6px 10px;flex:1;min-width:180px">
-        <button class="btn btn-primary btn-sm" id="btn-qtcool-oneclick">${icon('plus', 14)} ${t('models.qtcoolFetchModels')}</button>
-      </div>
-      <div style="font-size:11px;color:var(--text-tertiary);margin-top:6px">
-        ${t('models.qtcoolNoKey')} <a href="${QTCOOL.checkinUrl}" target="_blank" style="color:var(--primary)">${t('models.qtcoolCheckinPage')}</a> ${t('models.qtcoolCheckinHint')} <a href="${QTCOOL.usageUrl}" target="_blank" style="color:var(--primary)">${t('models.qtcoolDashboard')}</a> ${t('models.qtcoolCopyKey')}
-      </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:var(--space-md);padding:10px 14px;background:var(--bg-secondary);border:1px solid var(--border-primary);border-left:3px solid var(--primary);border-radius:var(--radius-md);font-size:var(--font-size-sm);color:var(--text-secondary)">
+      <span>${t('models.channelsGuide')}</span>
+      <button class="btn btn-sm btn-secondary" id="btn-goto-channels" type="button" style="white-space:nowrap;flex-shrink:0">${t('models.channelsGuideBtn')}</button>
     </div>
     <div id="default-model-bar"></div>
     <div style="margin-bottom:var(--space-md)">
@@ -58,7 +59,7 @@ export async function render() {
   `
 
   const state = { config: null, search: '', undoStack: [] }
-  // 非阻塞：先返回 DOM，后台加载数据
+  // 非阻塞:先返回 DOM,后台加载数据
   loadConfig(page, state)
   bindTopActions(page, state)
 
@@ -74,21 +75,36 @@ export async function render() {
 async function loadConfig(page, state) {
   const listEl = page.querySelector('#providers-list')
   try {
-    state.config = await api.readOpenclawConfig()
-    // 自动修复现有配置中的 baseUrl（如 Ollama 缺少 /v1），一次性迁移
-    const before = JSON.stringify(state.config?.models?.providers || {})
+    // 只在页面副本中规范化显示；打开页面不能改配置或 API 缓存。
+    state.config = structuredClone(await api.readOpenclawConfig())
     normalizeProviderUrls(state.config)
-    const after = JSON.stringify(state.config?.models?.providers || {})
-    if (before !== after) {
-      console.log('[models] 自动修复了服务商 baseUrl，正在保存...')
-      await api.writeOpenclawConfig(state.config)
-      toast(t('models.autoFixUrl'), 'info')
-    }
+    normalizeDefaultModelSelection(state.config)
     renderDefaultBar(page, state)
     renderProviders(page, state)
   } catch (e) {
-    listEl.innerHTML = '<div style="color:var(--error);padding:20px">' + t('models.configLoadFailed') + ': ' + e + '</div>'
-    toast(t('models.configLoadFailed') + ': ' + e, 'error')
+    console.error('[models] loadConfig failed:', e)
+    const detail = escapeHtml(e?.stack || e?.message || String(e))
+    const shortMsg = escapeHtml(e?.message || String(e))
+    listEl.innerHTML = `
+      <div class="models-load-error" style="padding:36px 20px;text-align:center;max-width:560px;margin:0 auto">
+        <div style="display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;border-radius:50%;background:rgba(239,68,68,0.10);color:var(--error);margin-bottom:14px">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="8" x2="12" y2="12"/>
+            <line x1="12" y1="16" x2="12.01" y2="16"/>
+          </svg>
+        </div>
+        <div style="color:var(--text-primary);font-weight:600;font-size:15px;margin-bottom:6px">${t('models.configLoadFailed')}</div>
+        <div style="color:var(--text-secondary);font-size:13px;line-height:1.65;margin-bottom:18px">${t('models.configLoadFailedHint')}</div>
+        <details style="text-align:left;margin-bottom:18px">
+          <summary style="cursor:pointer;color:var(--text-tertiary);font-size:12px;padding:4px 0;user-select:none">${t('models.configLoadDetails')}</summary>
+          <pre style="margin-top:8px;padding:10px 12px;background:var(--bg-secondary);border:1px solid var(--border-primary);border-radius:6px;font-size:11px;color:var(--text-secondary);white-space:pre-wrap;word-break:break-all;max-height:220px;overflow:auto;text-align:left">${detail}</pre>
+        </details>
+        <button class="btn btn-primary btn-sm" id="models-retry-load">${t('models.retryRestart')}</button>
+      </div>
+    `
+    listEl.querySelector('#models-retry-load')?.addEventListener('click', () => loadConfig(page, state))
+    toast(`${t('models.configLoadFailed')}: ${shortMsg}`, 'error')
   }
 }
 
@@ -96,16 +112,97 @@ function getCurrentPrimary(config) {
   return config?.agents?.defaults?.model?.primary || ''
 }
 
+function ensureConfigDefaultModelConfig(config) {
+  if (!config.agents) config.agents = {}
+  if (!config.agents.defaults) config.agents.defaults = {}
+  if (!config.agents.defaults.model) config.agents.defaults.model = {}
+  if (!Array.isArray(config.agents.defaults.model.fallbacks)) {
+    config.agents.defaults.model.fallbacks = []
+  }
+  return config.agents.defaults.model
+}
+
+function ensureDefaultModelConfig(state) {
+  return ensureConfigDefaultModelConfig(state.config)
+}
+
 function collectAllModels(config) {
   const result = []
   const providers = config?.models?.providers || {}
   for (const [pk, pv] of Object.entries(providers)) {
+    if (pk === GATEWAY_OFFICIAL_PROVIDER) continue
     for (const m of (pv.models || [])) {
       const id = typeof m === 'string' ? m : m.id
       if (id) result.push({ provider: pk, modelId: id, full: `${pk}/${id}` })
     }
   }
   return result
+}
+
+function normalizeDefaultModelMap(config, validModels, primary, fallbacks) {
+  const defaults = config?.agents?.defaults
+  if (!defaults) return false
+  const current = defaults.models && typeof defaults.models === 'object' && !Array.isArray(defaults.models) ? defaults.models : {}
+  const next = {}
+  if (primary) next[primary] = current[primary] && typeof current[primary] === 'object' && !Array.isArray(current[primary]) ? current[primary] : {}
+  for (const f of fallbacks || []) {
+    if (validModels.has(f) && !next[f]) next[f] = current[f] && typeof current[f] === 'object' && !Array.isArray(current[f]) ? current[f] : {}
+  }
+  for (const [key, value] of Object.entries(current)) {
+    if (validModels.has(key) && !next[key]) next[key] = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  }
+  const changed = JSON.stringify(current) !== JSON.stringify(next)
+  defaults.models = next
+  return syncExplicitModelPolicyAllow(defaults) || changed
+}
+
+function dedupeValidFallbacks(fallbacks, validModels, primary) {
+  const seen = new Set()
+  if (primary) seen.add(primary)
+  return (Array.isArray(fallbacks) ? fallbacks : [])
+    .filter(f => validModels.has(f))
+    .filter(f => {
+      if (seen.has(f)) return false
+      seen.add(f)
+      return true
+    })
+}
+
+function normalizeDefaultModelSelection(config) {
+  const allModels = collectAllModels(config)
+  // 受管模型只供专属 Agent 使用；没有普通模型时保留原默认配置。
+  if (!allModels.length && Object.hasOwn(config?.models?.providers || {}, GATEWAY_OFFICIAL_PROVIDER)) {
+    return { changed: false, primary: getCurrentPrimary(config) }
+  }
+  const validModels = new Set(allModels.map(m => m.full))
+  const modelConfig = ensureConfigDefaultModelConfig(config)
+  let changed = false
+  if (!allModels.length) {
+    if (modelConfig.primary) {
+      modelConfig.primary = ''
+      changed = true
+    }
+    if (modelConfig.fallbacks.length) {
+      modelConfig.fallbacks = []
+      changed = true
+    }
+    changed = normalizeDefaultModelMap(config, validModels, '', []) || changed
+    return { changed, primary: '' }
+  }
+  let primary = modelConfig.primary || ''
+  if (!validModels.has(primary)) {
+    const fallbackPrimary = modelConfig.fallbacks.find(f => validModels.has(f))
+    primary = fallbackPrimary || allModels[0].full
+    modelConfig.primary = primary
+    changed = true
+  }
+  const nextFallbacks = dedupeValidFallbacks(modelConfig.fallbacks, validModels, primary)
+  if (JSON.stringify(nextFallbacks) !== JSON.stringify(modelConfig.fallbacks)) {
+    modelConfig.fallbacks = nextFallbacks
+    changed = true
+  }
+  changed = normalizeDefaultModelMap(config, validModels, primary, modelConfig.fallbacks) || changed
+  return { changed, primary }
 }
 
 function getApiTypeLabel(apiType) {
@@ -116,25 +213,293 @@ function getApiTypeLabel(apiType) {
 function renderDefaultBar(page, state) {
   const bar = page.querySelector('#default-model-bar')
   const primary = getCurrentPrimary(state.config)
-  const allModels = collectAllModels(state.config)
-  const fallbacks = allModels.filter(m => m.full !== primary).map(m => m.full)
+  const fallbacks = state.config?.agents?.defaults?.model?.fallbacks || []
+  const visibleFallbacks = fallbacks.slice(0, 8)
+  const overflowFallbackCount = Math.max(0, fallbacks.length - visibleFallbacks.length)
+  const collapsed = !state.showFallbackEditor
+  const chevron = collapsed ? '▸' : '▾'
 
   bar.innerHTML = `
-    <div class="config-section" style="margin-bottom:var(--space-lg)">
-      <div class="config-section-title">${t('models.currentConfig')}</div>
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-        <div>
-          <span style="font-size:var(--font-size-sm);color:var(--text-tertiary)">${t('models.primaryModelLabel')}</span>
-          <span style="font-family:var(--font-mono);font-size:var(--font-size-sm);color:${primary ? 'var(--success)' : 'var(--error)'}">${primary || t('models.notConfigured')}</span>
-        </div>
-        <div>
-          <span style="font-size:var(--font-size-sm);color:var(--text-tertiary)">${t('models.fallbackModels')}</span>
-          <span style="font-size:var(--font-size-sm);color:var(--text-secondary)">${fallbacks.length ? fallbacks.join(', ') : t('models.fallbackNone')}</span>
+    <div class="config-section" style="margin-bottom:var(--space-lg); transition: all 0.3s ease;">
+      <div class="config-section-title" id="system-model-title" style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; cursor:pointer; user-select:none;">
+        <div style="display:flex; align-items:flex-start; gap:8px; min-width:0; flex:1">
+          <span style="display:inline-block;width:16px;font-size:12px;color:var(--text-tertiary);flex-shrink:0">${chevron}</span>
+          <span>${t('models.systemModelTitle')}</span>
+          <div style="display:flex; gap:8px; margin-left:12px; align-items:baseline; flex-wrap:wrap; min-width:0">
+            <span style="color:var(--success); font-family:var(--font-mono); font-size:0.9em; font-weight:500; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(primary || '')}">${primary || t('models.notConfigured')}</span>
+            <span style="font-size:11px; color:var(--text-tertiary); font-weight:normal; white-space:nowrap;">${t('models.nFallbacks', { count: fallbacks.length })}</span>
+          </div>
         </div>
       </div>
-      <div class="form-hint" style="margin-top:6px">${t('models.fallbackHint')}</div>
+
+      ${collapsed && fallbacks.length > 0 ? `
+      <div style="margin-top:12px; display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding-left:24px; max-height:56px; overflow:hidden;">
+        ${visibleFallbacks.map(f => `<span style="background:var(--bg-tertiary); border:1px solid var(--border-color); padding:2px 8px; border-radius:12px; font-size:11px; font-family:var(--font-mono); color:var(--text-secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:220px;" title="${escapeHtml(f)}">${escapeHtml(f)}</span>`).join('<span style="color:var(--text-tertiary); font-size:10px; flex-shrink:0;">→</span>')}
+        ${overflowFallbackCount ? `<span style="background:var(--bg-tertiary); border:1px solid var(--border-color); padding:2px 8px; border-radius:12px; font-size:11px; color:var(--text-tertiary)">+${overflowFallbackCount}</span>` : ''}
+      </div>
+      ` : ''}
+
+      <div id="fallback-waterfall-container" style="display:${state.showFallbackEditor ? 'block' : 'none'}; margin-top: 8px;">
+        ${renderFallbackWaterfall(state)}
+      </div>
+
+      ${collapsed ? '' : `<div class="form-hint" style="margin-top:8px">${t('models.fallbackHint')}</div>`}
     </div>
   `
+
+  // 绑定标题点击折叠/展开
+  bar.querySelector('#system-model-title').onclick = () => {
+    state.showFallbackEditor = !state.showFallbackEditor
+    renderDefaultBar(page, state)
+  }
+
+  if (state.showFallbackEditor) {
+    bindWaterfallActions(page, state)
+  }
+}
+
+function renderFallbackWaterfall(state) {
+  const primary = getCurrentPrimary(state.config)
+  const allModels = collectAllModels(state.config)
+  const currentFallbacks = state.config?.agents?.defaults?.model?.fallbacks || []
+
+  // 分组候选模型
+  const providers = state.config?.models?.providers || {}
+  const candidatesByProvider = {}
+  Object.keys(providers).forEach(pKey => {
+    if (pKey === GATEWAY_OFFICIAL_PROVIDER) return
+    const pModels = providers[pKey].models || []
+    const filtered = pModels.map(m => typeof m === 'string' ? m : m.id)
+      .filter(mId => {
+        const full = `${pKey}/${mId}`
+        return full !== primary && !currentFallbacks.includes(full)
+      })
+    if (filtered.length > 0) {
+      candidatesByProvider[pKey] = filtered
+    }
+  })
+
+  if (!state._fallback_candidates_collapsed) state._fallback_candidates_collapsed = {}
+
+  return `
+    <div class="fallback-editor-panel" style="background: var(--bg-secondary); padding: 12px; border-radius: var(--radius-md);">
+      <div style="margin-bottom: 12px; font-size: 11px; color: var(--text-secondary); background: var(--bg-info-subtle); padding: 6px 10px; border-radius: 4px; border-left: 3px solid var(--primary); line-height:1.6;">
+        ${t('models.bestPracticeHint')}
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px;">
+        <div style="background: var(--bg-tertiary); padding: 12px; border-radius: var(--radius-md); border: 1px solid var(--border-color);">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom: 8px;">
+            <div style="font-size: var(--font-size-xs); font-weight: bold; color: var(--text-tertiary);">${t('models.activeChainTitle')}</div>
+            ${currentFallbacks.length > 0 ? `<button class="btn btn-xs btn-secondary btn-clear-all-fb" style="padding:1px 6px; font-size:10px;">${t('models.clearAll')}</button>` : ''}
+          </div>
+          <div id="active-fallback-list" style="display: flex; flex-direction: column; gap: 4px; min-height: 50px;">
+            ${currentFallbacks.map((f, i) => `
+              <div class="fallback-chain-item" data-id="${f}" style="display: flex; align-items: center; justify-content: space-between; background: var(--bg-primary); padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border-color);">
+                <div style="display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1;">
+                  <span class="fallback-drag-handle" style="color:var(--text-tertiary);cursor:grab;user-select:none;font-size:14px;padding:2px; flex-shrink: 0;">⋮⋮</span>
+                  <span style="font-family: var(--font-mono); font-size: var(--font-size-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(f)}">${i + 1}. ${escapeHtml(f)}</span>
+                </div>
+                <div style="display: flex; gap: 4px; flex-shrink: 0;">
+                  <button class="btn btn-xs btn-secondary btn-set-primary-from-fb" data-id="${f}" style="padding: 1px 4px; font-size: 10px;">${t('models.setAsPrimary')}</button>
+                  <button class="btn-icon btn-remove-fb" data-id="${f}" title="${t('models.remove')}">${icon('x', 12)}</button>
+                </div>
+              </div>
+            `).join('')}
+            ${currentFallbacks.length === 0 ? `<div style="font-size: 12px; color: var(--text-tertiary); text-align: center; padding: 20px; border: 1px dashed var(--border-color); border-radius: 4px;">${t('models.noFallbackSelected')}</div>` : ''}
+          </div>
+        </div>
+
+        <div style="background: var(--bg-tertiary); padding: 12px; border-radius: var(--radius-md); border: 1px solid var(--border-color);">
+          <div style="font-size: var(--font-size-xs); font-weight: bold; margin-bottom: 8px; color: var(--text-tertiary);">${t('models.candidatePoolTitle')}</div>
+          <div id="candidate-model-pool" style="display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow-y: auto; padding-right: 4px;">
+            ${Object.keys(candidatesByProvider).length === 0 ? `<div style="font-size: 12px; color: var(--text-tertiary); text-align: center; padding: 20px;">${t('models.noCandidateModel')}</div>` :
+              Object.keys(candidatesByProvider).map(pKey => {
+                const collapsed = !!state._fallback_candidates_collapsed[pKey]
+                const mIds = candidatesByProvider[pKey]
+                return `
+                  <div class="candidate-provider-group" data-provider="${pKey}">
+                    <div class="candidate-provider-header" style="display: flex; align-items: center; gap: 6px; padding: 4px 8px; background: var(--bg-tertiary); border-radius: 4px; cursor: pointer; font-size: 11px; font-weight: bold; color: var(--text-secondary);">
+                      <span class="chevron">${collapsed ? '▸' : '▾'}</span>
+                      <span>${pKey}</span>
+                      <span style="margin-left: auto; color: var(--text-tertiary); font-weight: normal;">${mIds.length}</span>
+                    </div>
+                    <div class="candidate-provider-list" style="display: ${collapsed ? 'none' : 'flex'}; flex-direction: column; gap: 4px; padding: 4px 0 4px 12px;">
+                      ${mIds.map(mId => `
+                        <div class="candidate-item" style="display: flex; align-items: center; justify-content: space-between; background: var(--bg-primary); padding: 4px 8px; border-radius: 4px; border: 1px solid var(--border-color); opacity: 0.9;">
+                          <span style="font-family: var(--font-mono); font-size: 11px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(mId)}">${escapeHtml(mId)}</span>
+                          <button class="btn btn-xs btn-primary btn-add-fb" data-full="${pKey}/${mId}" style="padding: 1px 6px; font-size: 10px;">${t('models.add')}</button>
+                        </div>
+                      `).join('')}
+                    </div>
+                  </div>
+                `
+              }).join('')
+            }
+          </div>
+        </div>
+      </div>
+
+
+    </div>
+  `
+}
+
+function bindWaterfallActions(page, state) {
+  const container = page.querySelector('#fallback-waterfall-container')
+
+  // 移除
+  container.querySelectorAll('.btn-remove-fb').forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.id
+      const modelConfig = ensureDefaultModelConfig(state)
+      pushUndo(state)
+      modelConfig.fallbacks = modelConfig.fallbacks.filter(f => f !== id)
+      renderDefaultBar(page, state)
+      updateUndoBtn(page, state)
+      autoSave(state)
+    }
+  })
+
+  // 设为主用 (从备选链中提升)
+  container.querySelectorAll('.btn-set-primary-from-fb').forEach(btn => {
+    btn.onclick = () => {
+      const full = btn.dataset.id
+      pushUndo(state)
+      setPrimary(state, full)
+      renderDefaultBar(page, state)
+      renderProviders(page, state)
+      updateUndoBtn(page, state)
+      autoSave(state)
+      toast(t('models.setAsPrimarySuccess', { model: full }), 'success')
+    }
+  })
+
+  // 加入
+  container.querySelectorAll('.btn-add-fb').forEach(btn => {
+    btn.onclick = () => {
+      const full = btn.dataset.full
+      const modelConfig = ensureDefaultModelConfig(state)
+      if (modelConfig.fallbacks.includes(full)) return
+      pushUndo(state)
+      modelConfig.fallbacks.push(full)
+      renderDefaultBar(page, state)
+      updateUndoBtn(page, state)
+      autoSave(state)
+    }
+  })
+
+  // 清空全部备选
+  const clearAllBtn = container.querySelector('.btn-clear-all-fb')
+  if (clearAllBtn) {
+    clearAllBtn.onclick = async () => {
+      const yes = await showConfirm(t('models.confirmClearAll'))
+      if (!yes) return
+      const modelConfig = ensureDefaultModelConfig(state)
+      if (!modelConfig.fallbacks.length) return
+      pushUndo(state)
+      modelConfig.fallbacks = []
+      renderDefaultBar(page, state)
+      updateUndoBtn(page, state)
+      autoSave(state)
+    }
+  }
+
+  // 折叠候选服务商
+  container.querySelectorAll('.candidate-provider-header').forEach(header => {
+    header.onclick = () => {
+      const group = header.closest('.candidate-provider-group')
+      const pKey = group.dataset.provider
+      state._fallback_candidates_collapsed[pKey] = !state._fallback_candidates_collapsed[pKey]
+      renderDefaultBar(page, state)
+    }
+  })
+
+  // 拖拽排序逻辑 (适配当前列表)
+  const chainContainer = container.querySelector('#active-fallback-list')
+  if (chainContainer && state.config.agents.defaults.model.fallbacks?.length > 1) {
+    let dragged = null
+    let placeholder = null
+    let startY = 0
+
+    chainContainer.addEventListener('pointerdown', e => {
+      const handle = e.target.closest('.fallback-drag-handle')
+      if (!handle) return
+      const item = handle.closest('.fallback-chain-item')
+      if (!item) return
+
+      e.preventDefault()
+      dragged = item
+      startY = e.clientY
+
+      placeholder = document.createElement('div')
+      placeholder.style.cssText = `height:${item.offsetHeight}px;border:1px dashed var(--primary);border-radius:4px;margin-bottom:4px;background:var(--bg-tertiary)`
+      item.after(placeholder)
+
+      const rect = item.getBoundingClientRect()
+      item.style.position = 'fixed'
+      item.style.left = rect.left + 'px'
+      item.style.top = rect.top + 'px'
+      item.style.width = rect.width + 'px'
+      item.style.zIndex = '10000'
+      item.style.opacity = '0.9'
+      item.style.pointerEvents = 'none'
+      item.setPointerCapture(e.pointerId)
+    })
+
+    chainContainer.addEventListener('pointermove', e => {
+      if (!dragged || !placeholder) return
+      e.preventDefault()
+
+      const dy = e.clientY - startY
+      itemMove(dragged, dy)
+      startY = e.clientY
+
+      const siblings = [...chainContainer.querySelectorAll('.fallback-chain-item:not([style*="position: fixed"])')]
+      for (const sibling of siblings) {
+        const rect = sibling.getBoundingClientRect()
+        if (e.clientY < rect.top + rect.height / 2) {
+          sibling.before(placeholder)
+          return
+        }
+      }
+      if (siblings.length) siblings[siblings.length - 1].after(placeholder)
+    })
+
+    function itemMove(el, dy) {
+      const top = parseFloat(el.style.top)
+      el.style.top = (top + dy) + 'px'
+    }
+
+    chainContainer.addEventListener('pointerup', e => {
+      if (!dragged || !placeholder) return
+
+      dragged.style.position = ''
+      dragged.style.left = ''
+      dragged.style.top = ''
+      dragged.style.width = ''
+      dragged.style.zIndex = ''
+      dragged.style.opacity = ''
+      dragged.style.pointerEvents = ''
+
+      placeholder.before(dragged)
+      placeholder.remove()
+
+      // 更新顺序
+      const newOrderIds = [...chainContainer.querySelectorAll('.fallback-chain-item')].map(el => el.dataset.id)
+      const modelConfig = ensureDefaultModelConfig(state)
+      if (newOrderIds.join('\n') !== modelConfig.fallbacks.join('\n')) {
+        pushUndo(state)
+        modelConfig.fallbacks = newOrderIds
+        updateUndoBtn(page, state)
+        autoSave(state)
+      }
+
+      dragged = null
+      placeholder = null
+      renderDefaultBar(page, state) // 刷新索引数字
+    })
+  }
 }
 
 // 排序模型列表
@@ -189,7 +554,7 @@ function sortModels(models, sortBy) {
   return sorted
 }
 
-// 渲染服务商列表（渲染完后直接绑定事件）
+// 渲染服务商列表(渲染完后直接绑定事件)
 function renderProviders(page, state) {
   const listEl = page.querySelector('#providers-list')
   const providers = state.config?.models?.providers || {}
@@ -210,6 +575,7 @@ function renderProviders(page, state) {
 
   listEl.innerHTML = keys.map(key => {
     const p = providers[key]
+    if (key === GATEWAY_OFFICIAL_PROVIDER) return `<div class="config-section" data-provider="${key}"><div class="config-section-title">${escapeHtml(t('platform.gatewayOfficial.title'))}</div><p class="form-hint">${escapeHtml(t('platform.gatewayOfficial.managed'))}</p></div>`
     const models = p.models || []
     const filtered = search
       ? models.filter((m) => {
@@ -224,9 +590,9 @@ function renderProviders(page, state) {
     const chevron = collapsed ? '▸' : '▾'
     return `
       <div class="config-section" data-provider="${key}">
-        <div class="config-section-title" style="display:flex;justify-content:space-between;align-items:center">
-          <span style="cursor:pointer;user-select:none" data-action="toggle-provider"><span style="display:inline-block;width:16px;font-size:12px;color:var(--text-tertiary)">${chevron}</span>${key} <span style="font-size:var(--font-size-xs);color:var(--text-tertiary);font-weight:400">${getApiTypeLabel(p.api)} · ${t('models.nModels', { count: models.length })}</span></span>
-          <div style="display:flex;gap:8px">
+        <div class="config-section-title" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+          <span style="cursor:pointer;user-select:none;min-width:0;overflow:hidden;text-overflow:ellipsis" data-action="toggle-provider"><span style="display:inline-block;width:16px;font-size:12px;color:var(--text-tertiary)">${chevron}</span>${key} <span style="font-size:var(--font-size-xs);color:var(--text-tertiary);font-weight:400">${getApiTypeLabel(p.api)} · ${t('models.nModels', { count: models.length })}</span></span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
             <button class="btn btn-sm btn-secondary" data-action="edit-provider">${t('models.editProvider')}</button>
             <button class="btn btn-sm btn-secondary" data-action="add-model">${t('models.addModel')}</button>
             <button class="btn btn-sm btn-secondary" data-action="fetch-models">${t('models.fetchList')}</button>
@@ -235,11 +601,11 @@ function renderProviders(page, state) {
         </div>
         <div class="provider-body" style="${collapsed ? 'display:none' : ''}">
         ${models.length >= 2 ? `
-        <div style="display:flex;gap:6px;margin-bottom:var(--space-sm);align-items:center">
+        <div style="display:flex;gap:6px;margin-bottom:var(--space-sm);align-items:center;flex-wrap:wrap">
           <button class="btn btn-sm btn-secondary" data-action="batch-test">${t('models.batchTest')}</button>
           <button class="btn btn-sm btn-secondary" data-action="select-all">${t('models.selectAll')}</button>
           <button class="btn btn-sm btn-danger" data-action="batch-delete">${t('models.batchDelete')}</button>
-          <div style="margin-left:auto;display:flex;gap:6px;align-items:center">
+          <div style="margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <span style="font-size:var(--font-size-xs);color:var(--text-tertiary)">${t('models.sort')}</span>
             <select class="form-input" data-action="sort-models" style="padding:4px 8px;font-size:var(--font-size-xs);width:auto">
               <option value="default">${t('models.sortDefault')}</option>
@@ -262,11 +628,11 @@ function renderProviders(page, state) {
     `
   }).join('')
 
-  // innerHTML 完成后，直接给每个按钮绑定 onclick
+  // innerHTML 完成后,直接给每个按钮绑定 onclick
   bindProviderButtons(listEl, page, state)
 }
 
-// 渲染模型卡片（支持搜索高亮和批量选择 checkbox）
+// 渲染模型卡片(支持搜索高亮和批量选择 checkbox)
 function renderModelCards(providerKey, models, primary, search) {
   if (!models.length) {
     return `<div style="color:var(--text-tertiary);font-size:var(--font-size-sm);padding:8px 0">${t('models.noModel')}</div>`
@@ -281,7 +647,7 @@ function renderModelCards(providerKey, models, primary, search) {
     const meta = []
     if (name !== id) meta.push(name)
     if (m.contextWindow) meta.push((m.contextWindow / 1000) + 'K ' + t('models.context'))
-    // 测试状态标签：成功显示耗时，失败显示不可用
+    // 测试状态标签:成功显示耗时,失败显示不可用
     let latencyTag = ''
     if (m.testStatus === 'fail') {
       latencyTag = `<span style="font-size:var(--font-size-xs);padding:1px 6px;border-radius:var(--radius-sm);background:var(--error-muted, #fee2e2);color:var(--error)" title="${(m.testError || '').replace(/"/g, '&quot;')}">${t('models.unavailable')}</span>`
@@ -295,19 +661,19 @@ function renderModelCards(providerKey, models, primary, search) {
     if (testTime) meta.push(testTime)
     return `
       <div class="model-card" data-model-id="${id}" data-full="${full}"
-           style="background:${bgColor};border:1px solid ${borderColor};padding:10px 14px;border-radius:var(--radius-md);margin-bottom:8px;display:flex;align-items:center;gap:10px">
+           style="background:${bgColor};border:1px solid ${borderColor};padding:10px 14px;border-radius:var(--radius-md);margin-bottom:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <span class="drag-handle" style="color:var(--text-tertiary);cursor:grab;user-select:none;font-size:16px;padding:4px;touch-action:none">⋮⋮</span>
         <input type="checkbox" class="model-checkbox" data-model-id="${id}" style="flex-shrink:0;cursor:pointer">
-        <div style="flex:1;min-width:0">
-          <div style="display:flex;align-items:center;gap:8px">
-            <span style="font-family:var(--font-mono);font-size:var(--font-size-sm)">${id}</span>
+        <div style="flex:1 1 260px;min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+            <span style="font-family:var(--font-mono);font-size:var(--font-size-sm);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(id)}">${escapeHtml(id)}</span>
             ${isPrimary ? `<span style="font-size:var(--font-size-xs);background:var(--success);color:var(--text-inverse);padding:1px 6px;border-radius:var(--radius-sm)">${t('models.primaryModel')}</span>` : ''}
             ${m.reasoning ? `<span style="font-size:var(--font-size-xs);background:var(--accent-muted);color:var(--accent);padding:1px 6px;border-radius:var(--radius-sm)">${t('models.reasoning')}</span>` : ''}
             ${latencyTag}
           </div>
-          <div style="font-size:var(--font-size-xs);color:var(--text-tertiary);margin-top:2px">${meta.join(' · ') || ''}</div>
+          <div style="font-size:var(--font-size-xs);color:var(--text-tertiary);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(meta.join(' · '))}">${escapeHtml(meta.join(' · ')) || ''}</div>
         </div>
-        <div style="display:flex;gap:6px;flex-shrink:0">
+        <div style="display:flex;gap:6px;flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;margin-left:auto">
           <button class="btn btn-sm btn-secondary" data-action="test-model">${t('models.testBtn')}</button>
           ${!isPrimary ? `<button class="btn btn-sm btn-secondary" data-action="set-primary">${t('models.setPrimary')}</button>` : ''}
           <button class="btn btn-sm btn-secondary" data-action="edit-model">${t('models.editModel')}</button>
@@ -334,7 +700,7 @@ function findModelIdx(provider, modelId) {
 
 // ===== 自动保存 + 撤销机制 =====
 
-// 保存快照到撤销栈（变更前调用）
+// 保存快照到撤销栈(变更前调用)
 function pushUndo(state) {
   state.undoStack.push(JSON.parse(JSON.stringify(state.config)))
   if (state.undoStack.length > 20) state.undoStack.shift()
@@ -351,7 +717,8 @@ async function undo(page, state) {
   toast(t('models.undone'), 'info')
 }
 
-// 自动保存（防抖 300ms）
+// 自动保存（防抖 300ms）+ Gateway 重启队列（3s 防抖 + 单飞行锁）
+// 解决 issue #243 / #244 / #240：快速连续编辑不再触发多次重启
 let _saveTimer = null
 let _batchTestAbort = null // 批量测试终止控制器
 
@@ -359,42 +726,32 @@ export function cleanup() {
   clearTimeout(_saveTimer)
   _saveTimer = null
   if (_batchTestAbort) { _batchTestAbort.abort = true; _batchTestAbort = null }
+  cancelPendingRestart()
 }
 function autoSave(state) {
   clearTimeout(_saveTimer)
   _saveTimer = setTimeout(() => doAutoSave(state), 300)
 }
 
-/** 已知的 API 类型错误→正确映射，自动修复用户手动编辑或旧版本配置 */
-const API_TYPE_FIXES = {
-  'google-gemini': 'google-generative-ai',
-  'gemini': 'google-generative-ai',
-  'google': 'google-generative-ai',
-  'anthropic': 'anthropic-messages',
-  'openai': 'openai-completions',
-  'openai-chat': 'openai-completions',
-}
-const VALID_API_TYPES = new Set(API_TYPES.map(t => t.value))
-
-/** 保存前规范化所有服务商的 baseUrl 和 API 类型，确保 Gateway 能正确调用 */
+/** 保存前规范化所有服务商的 baseUrl 和 API 类型,确保 Gateway 能正确调用 */
 function normalizeProviderUrls(config) {
   const providers = config?.models?.providers
   if (!providers) return
-  for (const [, p] of Object.entries(providers)) {
+  for (const [key, p] of Object.entries(providers)) {
+    if (key === GATEWAY_OFFICIAL_PROVIDER) continue
     // 修复 API 类型
     if (p.api) {
       const lower = p.api.toLowerCase().trim()
-      if (API_TYPE_FIXES[lower]) {
-        p.api = API_TYPE_FIXES[lower]
-      } else if (!VALID_API_TYPES.has(lower)) {
-        console.warn(`[models] 未知 API 类型「${p.api}」，自动修正为 openai-completions`)
-        p.api = 'openai-completions'
+      p.api = normalizeModelApiType(lower)
+      if (!isSupportedModelApiType(p.api)) {
+        console.warn(`[models] 保留当前 OpenClaw 提供的未知 API 类型「${p.api}」`)
+        continue
       }
     }
 
     if (!p.baseUrl) continue
     let url = p.baseUrl.replace(/\/+$/, '')
-    // 去掉尾部的已知端点路径（用户可能粘贴了完整 URL）
+    // 去掉尾部的已知端点路径(用户可能粘贴了完整 URL)
     for (const suffix of ['/api/chat', '/api/generate', '/api/tags', '/api', '/chat/completions', '/completions', '/responses', '/messages', '/models']) {
       if (url.endsWith(suffix)) { url = url.slice(0, -suffix.length); break }
     }
@@ -403,23 +760,23 @@ function normalizeProviderUrls(config) {
     if (apiType === 'anthropic-messages') {
       if (!url.endsWith('/v1')) url += '/v1'
     } else if (apiType !== 'google-generative-ai' && apiType !== 'ollama') {
-      // Ollama OpenAI 兼容模式端口检测：11434 默认需要加 /v1（ollama 原生 API 不需要）
+      // Ollama OpenAI 兼容模式端口检测:11434 默认需要加 /v1(ollama 原生 API 不需要)
       if (/:11434$/.test(url) && !url.endsWith('/v1')) url += '/v1'
-      // 不再强制追加 /v1，尊重用户填写的 URL（火山引擎等第三方用 /v3 等路径）
+      // 不再强制追加 /v1,尊重用户填写的 URL(火山引擎等第三方用 /v3 等路径)
     }
     p.baseUrl = url
   }
 }
 
-// 仅保存配置，不重启 Gateway（用于测试结果等元数据持久化）
+// 仅保存配置,不重启 Gateway(用于测试结果等元数据持久化)
 async function saveConfigOnly(state) {
   try {
     const primary = getCurrentPrimary(state.config)
     if (primary) applyDefaultModel(state)
     normalizeProviderUrls(state.config)
-    await api.writeOpenclawConfig(state.config)
+    await api.writeOpenclawConfig(state.config, { noReload: true })
   } catch (e) {
-    toast(t('models.saveFailed') + ': ' + e, 'error')
+    toast(humanizeError(e, t('models.saveFailed')), 'error')
   }
 }
 
@@ -428,33 +785,57 @@ async function doAutoSave(state) {
     const primary = getCurrentPrimary(state.config)
     if (primary) applyDefaultModel(state)
     normalizeProviderUrls(state.config)
-    await api.writeOpenclawConfig(state.config)
+    await api.writeOpenclawConfig(state.config, { noReload: true })
 
-    // 重启 Gateway 使配置生效（Gateway 不支持 SIGHUP 热重载）
-    toast(t('models.configSavedRestarting'), 'info')
-    try {
-      await api.restartGateway()
-      toast(t('models.configEffective'), 'success')
-    } catch (e) {
-      // 重启失败时提供手动重试按钮
-      const restartBtn = document.createElement('button')
-      restartBtn.className = 'btn btn-sm btn-primary'
-      restartBtn.textContent = t('models.retryRestart')
-      restartBtn.style.marginLeft = '8px'
-      restartBtn.onclick = async () => {
-        try {
-          toast(t('models.restarting'), 'info')
-          await api.restartGateway()
-          toast(t('models.restartOk'), 'success')
-        } catch (e2) {
-          toast(t('models.restartFailed') + ': ' + e2.message, 'error')
-        }
-      }
-      toast(t('models.configSavedGwFailed') + ': ' + e.message, 'warning', { action: restartBtn })
+    // ⚠ 只有 Gateway 已经在运行时才触发 restart 让配置生效。
+    // 如果 Gateway 没启动（首次安装 / 用户手动停了），盲目调 restart_gateway 会：
+    //   1) HTTP 重载失败（端口没人）→ fallback 到 restart_service 强制启动
+    //   2) Gateway 启动失败 → 触发后端 Guardian 自动跑 doctor --fix → 卡 30s
+    //   3) 用户看到的全是错误 toast，但**配置实际已经写入文件了**
+    // 改成：先 probe，运行才 schedule restart；没运行就静默告诉用户"已保存"。
+    const gwRunning = await api.probeGatewayPort().catch(() => false)
+    if (gwRunning) {
+      // 配置已写入。使用 3s 防抖 + 单飞行锁排队重启，避免快速连续编辑触发多次重启。
+      showRestartPendingToast()
+      scheduleGatewayRestart({ reason: 'models-page' })
+    } else {
+      toast(t('models.configSavedGwNotRunning'), 'info', { duration: 4000 })
     }
   } catch (e) {
-    toast(t('models.autoSaveFailed') + ': ' + e, 'error')
+    toast(humanizeError(e, t('models.autoSaveFailed')), 'error')
   }
+}
+
+function showRestartPendingToast() {
+  const applyNow = document.createElement('button')
+  applyNow.className = 'btn btn-sm btn-primary'
+  applyNow.textContent = t('models.applyNow')
+  applyNow.style.marginLeft = '8px'
+  applyNow.onclick = () => fireRestartNow()
+  toast(t('models.configQueued'), 'info', { action: applyNow, duration: 3500 })
+}
+
+/**
+ * 处理重启队列事件并展示 toast。监听在模块级别，全生命周期生效。
+ * - succeeded → 成功提示
+ * - failed    → 失败提示 + 重试按钮
+ */
+function handleRestartState(ev) {
+  if (ev.event === 'succeeded') {
+    toast(t('models.configEffective'), 'success')
+  } else if (ev.event === 'failed') {
+    const retryBtn = document.createElement('button')
+    retryBtn.className = 'btn btn-sm btn-primary'
+    retryBtn.textContent = t('models.retryRestart')
+    retryBtn.style.marginLeft = '8px'
+    retryBtn.onclick = () => scheduleGatewayRestart({ delay: 0, reason: 'retry' })
+    toast(t('models.configSavedGwFailed') + ': ' + ev.error, 'warning', { action: retryBtn, duration: 6000 })
+  }
+}
+
+let _restartStateOff = null
+if (typeof window !== 'undefined' && !_restartStateOff) {
+  _restartStateOff = onRestartState(handleRestartState)
 }
 
 // 更新撤销按钮状态
@@ -466,7 +847,7 @@ function updateUndoBtn(page, state) {
   btn.textContent = n ? t('models.undoN', { n }) : t('models.undo')
 }
 
-// 渲染完成后，直接给每个 [data-action] 按钮绑定 onclick
+// 渲染完成后,直接给每个 [data-action] 按钮绑定 onclick
 function bindProviderButtons(listEl, page, state) {
   // 绑定排序下拉框
   listEl.querySelectorAll('select[data-action="sort-models"]').forEach(select => {
@@ -484,7 +865,7 @@ function bindProviderButtons(listEl, page, state) {
         // 将排序固化到底层数据并保存
         pushUndo(state)
         provider.models = sortModels(provider.models, val)
-        // 恢复下拉框显示 "默认顺序"，因为新顺序已经变成了默认顺序
+        // 恢复下拉框显示 "默认顺序",因为新顺序已经变成了默认顺序
         state.sortBy = 'default'
         renderProviders(page, state)
         autoSave(state)
@@ -493,7 +874,7 @@ function bindProviderButtons(listEl, page, state) {
     }
   })
 
-  // 绑定拖拽排序（Pointer 事件实现，兼容 Tauri WebView2/WKWebView）
+  // 绑定拖拽排序(Pointer 事件实现,兼容 Tauri WebView2/WKWebView)
   listEl.querySelectorAll('.provider-models').forEach(container => {
     let dragged = null
     let placeholder = null
@@ -609,7 +990,7 @@ function bindProviderButtons(listEl, page, state) {
     if (!provider) return
     const card = btn.closest('.model-card')
 
-        // checkbox 改变时不需要阻止冒泡，由 handleAction 内部处理
+        // checkbox 改变时不需要阻止冒泡,由 handleAction 内部处理
     if (btn.type === 'checkbox') {
       btn.onchange = (e) => {
         handleAction(action, btn, card, section, providerKey, provider, page, state)
@@ -625,6 +1006,7 @@ function bindProviderButtons(listEl, page, state) {
 
 // 统一处理按钮动作
 async function handleAction(action, btn, card, section, providerKey, provider, page, state) {
+  if (providerKey === GATEWAY_OFFICIAL_PROVIDER) return
   switch (action) {
     case 'edit-provider':
       editProvider(page, state, providerKey)
@@ -638,12 +1020,17 @@ async function handleAction(action, btn, card, section, providerKey, provider, p
     case 'delete-provider': {
       const yes = await showConfirm(t('models.confirmDeleteProvider', { name: providerKey }))
       if (!yes) return
+      await api.deleteOpenclawModelProvider(providerKey, { noReload: true })
       pushUndo(state)
       delete state.config.models.providers[providerKey]
       renderProviders(page, state)
       renderDefaultBar(page, state)
       updateUndoBtn(page, state)
-      autoSave(state)
+      const gwRunning = await api.probeGatewayPort().catch(() => false)
+      if (gwRunning) {
+        showRestartPendingToast()
+        scheduleGatewayRestart({ reason: 'models-page-delete-provider' })
+      }
       toast(t('models.providerDeleted', { name: providerKey }), 'info')
       break
     }
@@ -697,33 +1084,48 @@ async function handleAction(action, btn, card, section, providerKey, provider, p
   }
 }
 
-// 设置主模型（仅修改 state，不写入文件）
+// 设置主模型入口
 function setPrimary(state, full) {
-  if (!state.config.agents) state.config.agents = {}
-  if (!state.config.agents.defaults) state.config.agents.defaults = {}
-  if (!state.config.agents.defaults.model) state.config.agents.defaults.model = {}
-  state.config.agents.defaults.model.primary = full
+  if (full.startsWith(GATEWAY_OFFICIAL_PROVIDER + '/')) return
+  const oldPrimary = getCurrentPrimary(state.config)
+  if (oldPrimary === full) return
+
+  // 1. 设置新主模型状态
+  ensureDefaultModelConfig(state).primary = full
+
+  // 2. 轮转备选链状态
+  rotateFallbackChain(state, oldPrimary, full)
 }
 
-// 应用默认模型：primary + 其余自动成为备选
-// 确保 primary 指向的模型仍然存在，不存在则自动切到第一个可用模型
+// 处理主模型变更后，备选链的数据流转
+function rotateFallbackChain(state, oldPrimary, newPrimary) {
+  const modelConfig = ensureDefaultModelConfig(state)
+  const validModels = new Set(collectAllModels(state.config).map(m => m.full))
+  const seen = new Set()
+
+  // 从备选链中移除新上位的主模型
+  const newFallbacks = (modelConfig.fallbacks || [])
+    .filter(f => f !== newPrimary && validModels.has(f))
+    .filter(f => {
+      if (seen.has(f)) return false
+      seen.add(f)
+      return true
+    })
+
+  // 将原主模型降级放入备选链
+  if (oldPrimary && oldPrimary !== newPrimary && validModels.has(oldPrimary) && !seen.has(oldPrimary)) {
+    newFallbacks.push(oldPrimary)
+  }
+
+  modelConfig.fallbacks = newFallbacks
+}
+
+// 应用默认模型:primary + 其余自动成为备选
+// 确保 primary 指向的模型仍然存在,不存在则自动切到第一个可用模型
 function ensureValidPrimary(state) {
-  const primary = getCurrentPrimary(state.config)
-  const allModels = collectAllModels(state.config)
-  if (allModels.length === 0) {
-    // 所有模型都没了，清空 primary
-    if (state.config.agents?.defaults?.model) {
-      state.config.agents.defaults.model.primary = ''
-    }
-    return
-  }
-  const exists = allModels.some(m => m.full === primary)
-  if (!exists) {
-    // primary 指向已删除的模型，自动切到第一个
-    const newPrimary = allModels[0].full
-    setPrimary(state, newPrimary)
-    toast(t('models.primaryAutoSwitch', { model: newPrimary }), 'info')
-  }
+  const current = getCurrentPrimary(state.config)
+  const normalized = normalizeDefaultModelSelection(state.config)
+  if (normalized.changed && current !== normalized.primary) toast(t('models.primaryAutoSwitch', { model: normalized.primary || t('models.notConfigured') }), 'info')
 }
 
 function applyDefaultModel(state) {
@@ -733,147 +1135,145 @@ function applyDefaultModel(state) {
   const defaults = state.config.agents.defaults
   if (!defaults.model) defaults.model = {}
   defaults.model.primary = primary
+  if (!Array.isArray(defaults.model.fallbacks)) defaults.model.fallbacks = []
+  if (!defaults.models || typeof defaults.models !== 'object' || Array.isArray(defaults.models)) defaults.models = {}
 
-  // fallbacks / models 仅在为空时初始化（首次安装友好），不再每次保存都覆盖
-  // 避免用户精心维护的精简 fallback 链被重写，且随模型增多不断膨胀 (fixes #190)
-  if (!defaults.model.fallbacks || defaults.model.fallbacks.length === 0) {
-    const allModels = collectAllModels(state.config)
-    defaults.model.fallbacks = allModels.filter(m => m.full !== primary).map(m => m.full)
-  }
-  if (!defaults.models || Object.keys(defaults.models).length === 0) {
-    const allModels = collectAllModels(state.config)
-    const modelsMap = {}
-    modelsMap[primary] = {}
-    for (const m of allModels) { if (m.full !== primary) modelsMap[m.full] = {} }
-    defaults.models = modelsMap
-  }
+  // 注意:不再在 fallbacks/models 为空时自动塞入"全部可用模型"。
+  // 旧逻辑会导致用户清空备选链或新增主模型后,一次保存就把所有候选自动加进 fallbacks/models,
+  // 用户点"加入"时模型已经全部在备选链里 → 候选池空 → "加入"按钮显示"无可用候选模型",
+  // 看起来就像"加入按钮没效果"。空备选链是合法状态:此时 Gateway 主模型失败直接报错,不做隐式 fallback。
+  normalizeDefaultModelSelection(state.config)
 
-  // 注意：不再强制同步到各 agent 的 model.primary
-  // 子 Agent 的模型覆盖是 OpenClaw 正常功能（用户可通过对话为不同 Agent 设置不同模型）
-  // 强制覆盖会导致 #142：重开 ClawPanel 后子 Agent 模型配置被重置
+  // 注意:不再强制同步到各 agent 的 model.primary
+  // 子 Agent 的模型覆盖是 OpenClaw 正常功能(用户可通过对话为不同 Agent 设置不同模型)
+  // 强制覆盖会导致 #142:重开 ClawPanel 后子 Agent 模型配置被重置
 }
 
 // 顶部按钮事件
 function bindTopActions(page, state) {
   page.querySelector('#btn-add-provider').onclick = () => addProvider(page, state)
+  page.querySelector('#btn-import-client').onclick = () => importClientConfigs(page, state)
+  const gotoChannels = page.querySelector('#btn-goto-channels')
+  if (gotoChannels) gotoChannels.onclick = () => { window.location.hash = '#/model-channels' }
   page.querySelector('#btn-undo').onclick = () => undo(page, state)
+}
 
-  // 晴辰云：获取模型列表 → 弹窗让用户选择要添加的模型
-  page.querySelector('#btn-qtcool-oneclick').onclick = async () => {
-    if (!state.config) { toast(t('models.configNotReady'), 'warning'); return }
+function uniqueProviderKey(providers, desired) {
+  const base = (desired || 'imported').replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'imported'
+  if (!providers[base]) return base
+  let i = 2
+  while (providers[`${base}-${i}`]) i++
+  return `${base}-${i}`
+}
 
-    const bannerKeyInput = page.querySelector('#qtcool-apikey')
-    const bannerKey = bannerKeyInput ? bannerKeyInput.value.trim() : ''
+function candidateModels(candidate) {
+  const ids = Array.isArray(candidate.models) ? candidate.models.filter(Boolean) : []
+  return [...new Set(ids)].map(id => ({ id, name: id }))
+}
 
-    const btn = page.querySelector('#btn-qtcool-oneclick')
-    btn.textContent = t('models.qtcoolFetching')
-    btn.disabled = true
-
-    const models = await fetchQtcoolModels(bannerKey || undefined)
-
-    btn.innerHTML = `${icon('plus', 14)} ${t('models.qtcoolFetchModels')}`
-    btn.disabled = false
-
-    if (!models.length) {
-      toast(t('models.fetchRemoteFailed'), 'error')
-      return
-    }
-
-    // 已有的模型 ID
-    const existingProvider = (state.config.models?.providers || {})[QTCOOL.providerKey]
-    const existingIds = new Set((existingProvider?.models || []).map(m => typeof m === 'string' ? m : m.id))
-
-    // 弹窗让用户勾选要添加的模型
-    const overlay = document.createElement('div')
-    overlay.className = 'modal-overlay'
-    overlay.innerHTML = `
-      <div class="modal" style="max-height:80vh;overflow-y:auto">
-        <div class="modal-title">${t('models.qtcoolSelectTitle')}</div>
-        <div class="form-hint" style="margin-bottom:12px">${t('models.qtcoolSelectHint', { count: models.length })}</div>
-        ${!existingProvider ? `<div style="margin-bottom:12px">
-          <label class="form-label" style="font-size:var(--font-size-xs)">${t('models.qtcoolKeyLabel')} <a href="${QTCOOL.checkinUrl}" target="_blank" style="color:var(--primary);font-weight:400">${t('models.qtcoolKeyCheckinLink')}</a></label>
-          <input class="form-input" id="qtsel-apikey" placeholder="${t('models.qtcoolKeyPlaceholder2')}" style="font-size:12px">
-        </div>` : ''}
-        <div style="margin-bottom:12px;display:flex;gap:8px">
-          <button class="btn btn-sm btn-secondary" id="qtsel-all">${t('models.selectAll')}</button>
-          <button class="btn btn-sm btn-secondary" id="qtsel-none">${t('models.selectNone')}</button>
-        </div>
-        <div id="qtmodel-list" style="display:flex;flex-direction:column;gap:6px;max-height:40vh;overflow-y:auto;padding-right:4px">
-          ${models.map(m => {
-            const already = existingIds.has(m.id)
-            return `<label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:var(--radius-md);cursor:pointer;background:var(--bg-tertiary);opacity:${already ? '0.5' : '1'}">
-              <input type="checkbox" value="${m.id}" ${already ? `disabled title="${t('models.alreadyAdded')}"` : 'checked'} style="accent-color:var(--primary)">
-              <span style="font-size:var(--font-size-sm);flex:1">${m.id}</span>
-              ${already ? `<span style="font-size:10px;color:var(--text-tertiary)">${t('models.already')}</span>` : ''}
-            </label>`
-          }).join('')}
-        </div>
-        <div class="modal-actions" style="margin-top:16px">
-          <button class="btn btn-primary" id="qtsel-confirm">${icon('plus', 14)} ${t('models.qtcoolAddSelected')}</button>
-          <button class="btn btn-secondary" id="qtsel-cancel">${t('common.cancel')}</button>
-        </div>
+async function importClientConfigs(page, state) {
+  if (!state.config) { toast(t('models.configNotReady'), 'warning'); return }
+  const btn = page.querySelector('#btn-import-client')
+  const oldText = btn?.textContent
+  if (btn) { btn.disabled = true; btn.textContent = t('models.importScanning') }
+  let candidates = []
+  try {
+    const result = await api.scanModelClientConfigs()
+    candidates = Array.isArray(result?.candidates) ? result.candidates : []
+  } catch (e) {
+    toast(humanizeError(e, t('models.importScanFailed')), 'error')
+    return
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = oldText || t('models.importClientConfigs') }
+  }
+  if (!candidates.length) {
+    toast(t('models.importNoneFound'), 'info')
+    return
+  }
+  const overlay = document.createElement('div')
+  overlay.className = 'modal-overlay'
+  overlay.innerHTML = `
+    <div class="modal" style="max-height:85vh;overflow-y:auto;max-width:760px">
+      <div class="modal-title">${t('models.importClientTitle')}</div>
+      <div class="form-hint" style="margin-bottom:12px;line-height:1.7">${t('models.importClientHint')}</div>
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow:auto;padding-right:4px">
+        ${candidates.map((c, idx) => {
+          const models = candidateModels(c)
+          const status = c.apiKeyStatus === 'found' ? t('models.importKeyFound') : (c.apiKeyStatus === 'missing' ? t('models.importKeyMissing') : t('models.importKeyNone'))
+          const disabled = !c.importable || c.apiKeyStatus === 'missing' || !models.length
+          const checked = !disabled && c.apiKeyStatus !== 'missing'
+          return `
+            <label style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--border-color);border-radius:var(--radius-md);background:var(--bg-tertiary);opacity:${disabled ? '0.65' : '1'}">
+              <input type="checkbox" data-index="${idx}" ${disabled ? 'disabled' : ''} ${checked ? 'checked' : ''} style="margin-top:4px;accent-color:var(--primary)">
+              <div style="flex:1;min-width:0">
+                <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <strong style="color:var(--text-primary)">${escapeHtml(c.displayName || c.providerKey || c.source)}</strong>
+                  <span style="font-size:11px;color:var(--text-tertiary)">${escapeHtml(c.source || '')}</span>
+                </div>
+                <div style="font-size:12px;color:var(--text-secondary);line-height:1.7;margin-top:4px">
+                  ${t('models.providerName')}: <code>${escapeHtml(c.providerKey || '')}</code>
+                  · ${t('models.apiType')}: <code>${escapeHtml(getApiTypeLabel(c.api))}</code>
+                  · ${t('models.apiKey')}: <code>${escapeHtml(c.apiKey || '-')}</code> <span style="color:${c.apiKeyStatus === 'found' ? 'var(--success)' : 'var(--warning, #d97706)'}">${status}</span>
+                </div>
+                <div style="font-size:12px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(c.baseUrl || '')}">${escapeHtml(c.baseUrl || '')}</div>
+                <div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:6px">
+                  ${models.map(m => `<span style="font-size:11px;font-family:var(--font-mono);background:var(--bg-primary);border:1px solid var(--border-color);border-radius:12px;padding:2px 7px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(m.id)}">${escapeHtml(m.id)}</span>`).join('')}
+                </div>
+                ${c.warning ? `<div class="form-hint" style="margin-top:6px;color:var(--warning, #d97706)">${escapeHtml(c.warning)}</div>` : ''}
+                ${c.authHint ? `<div class="form-hint" style="margin-top:6px">${t('models.importAuthHint')}: <code>${escapeHtml(c.authHint)}</code></div>` : ''}
+                ${!models.length ? `<div class="form-hint" style="margin-top:6px;color:var(--warning, #d97706)">${t('models.importNoModels')}</div>` : ''}
+              </div>
+            </label>
+          `
+        }).join('')}
       </div>
-    `
-    document.body.appendChild(overlay)
-    // 从横幅预填充 key
-    const dialogKeyInput = overlay.querySelector('#qtsel-apikey')
-    if (dialogKeyInput && bannerKey) dialogKeyInput.value = bannerKey
-    overlay.querySelector('#qtsel-cancel').onclick = () => overlay.remove()
-    overlay.querySelector('#qtsel-all').onclick = () => {
-      overlay.querySelectorAll('#qtmodel-list input:not(:disabled)').forEach(cb => cb.checked = true)
-    }
-    overlay.querySelector('#qtsel-none').onclick = () => {
-      overlay.querySelectorAll('#qtmodel-list input:not(:disabled)').forEach(cb => cb.checked = false)
-    }
-    overlay.querySelector('#qtsel-confirm').onclick = () => {
-      const selected = [...overlay.querySelectorAll('#qtmodel-list input:checked:not(:disabled)')].map(cb => cb.value)
-      if (!selected.length) { toast(t('models.qtcoolNoneSelected'), 'info'); return }
-
-      // 新建服务商时需要 API Key
-      const keyInput = overlay.querySelector('#qtsel-apikey')
-      const apiKey = keyInput ? keyInput.value.trim() : ''
-      if (!existingProvider && !apiKey) {
-        toast(t('models.qtcoolNoKeyWarn'), 'warning')
-        keyInput?.focus()
-        return
+      <div class="modal-actions" style="margin-top:16px">
+        <button class="btn btn-primary" data-action="import">${t('models.importSelected')}</button>
+        <button class="btn btn-secondary" data-action="cancel">${t('common.cancel')}</button>
+      </div>
+    </div>
+  `
+  document.body.appendChild(overlay)
+  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove() })
+  overlay.querySelector('[data-action="cancel"]').onclick = () => overlay.remove()
+  overlay.querySelector('[data-action="import"]').onclick = () => {
+    const selected = [...overlay.querySelectorAll('input[type="checkbox"]:checked')]
+      .map(input => candidates[Number(input.dataset.index)])
+      .filter(candidate => candidate && candidate.importable && candidate.apiKeyStatus !== 'missing')
+    if (!selected.length) { toast(t('models.importNoneSelected'), 'warning'); return }
+    pushUndo(state)
+    if (!state.config.models) state.config.models = { mode: 'replace', providers: {} }
+    if (!state.config.models.providers) state.config.models.providers = {}
+    const providers = state.config.models.providers
+    let imported = 0
+    let firstFull = ''
+    for (const candidate of selected) {
+      const models = candidateModels(candidate)
+      if (!models.length) continue
+      const key = uniqueProviderKey(providers, candidate.providerKey || candidate.id)
+      providers[key] = {
+        baseUrl: candidate.baseUrl || '',
+        apiKey: candidate.apiKey || '',
+        api: candidate.api || 'openai-completions',
+        models,
       }
-      overlay.remove()
-
-      pushUndo(state)
-      if (!state.config.models) state.config.models = {}
-      if (!state.config.models.providers) state.config.models.providers = {}
-
-      const selectedModels = models.filter(m => selected.includes(m.id))
-      if (existingProvider) {
-        let added = 0
-        for (const m of selectedModels) {
-          if (!existingIds.has(m.id)) { existingProvider.models.push({ ...m }); added++ }
-        }
-        toast(added ? t('models.qtcoolAdded', { count: added }) : t('models.qtcoolAllExist'), added ? 'success' : 'info')
-      } else {
-        state.config.models.providers[QTCOOL.providerKey] = {
-          baseUrl: QTCOOL.baseUrl,
-          apiKey: apiKey,
-          api: QTCOOL.api,
-          models: selectedModels.map(m => ({ ...m })),
-        }
-        if (!getCurrentPrimary(state.config) && selectedModels.length) {
-          if (!state.config.agents) state.config.agents = {}
-          if (!state.config.agents.defaults) state.config.agents.defaults = {}
-          if (!state.config.agents.defaults.model) state.config.agents.defaults.model = {}
-          state.config.agents.defaults.model.primary = QTCOOL.providerKey + '/' + selectedModels[0].id
-        }
-        toast(t('models.qtcoolProviderAdded', { count: selectedModels.length }), 'success')
-      }
-      renderProviders(page, state)
-      renderDefaultBar(page, state)
-      updateUndoBtn(page, state)
-      autoSave(state)
+      if (!firstFull && candidate.apiKeyStatus !== 'missing') firstFull = `${key}/${models[0].id}`
+      imported++
     }
+    if (!imported) { toast(t('models.importNoImportable'), 'warning'); return }
+    if (!getCurrentPrimary(state.config) && firstFull) {
+      ensureDefaultModelConfig(state).primary = firstFull
+    }
+    overlay.remove()
+    renderProviders(page, state)
+    renderDefaultBar(page, state)
+    updateUndoBtn(page, state)
+    autoSave(state)
+    toast(t('models.importDone', { count: imported }), 'success')
   }
 }
 
-// 添加服务商（带预设快捷选择）
+// 添加服务商(带预设快捷选择)
 function addProvider(page, state) {
   // 构建预设按钮 HTML
   const presetsHtml = PROVIDER_PRESETS.filter(p => !p.hidden).map(p =>
@@ -921,6 +1321,7 @@ function addProvider(page, state) {
   `
 
   document.body.appendChild(overlay)
+  attachTermTooltips(overlay)
 
   // 预设按钮点击自动填充
   overlay.querySelectorAll('.preset-btn').forEach(btn => {
@@ -933,7 +1334,7 @@ function addProvider(page, state) {
       // 高亮选中的预设
       overlay.querySelectorAll('.preset-btn').forEach(b => b.style.opacity = '0.5')
       btn.style.opacity = '1'
-      // 显示服务商详情（官网、描述）
+      // 显示服务商详情(官网、描述)
       const detailEl = overlay.querySelector('#preset-detail')
       if (detailEl) {
         if (preset.desc || preset.site) {
@@ -979,21 +1380,25 @@ function addProvider(page, state) {
 // 编辑服务商
 function editProvider(page, state, providerKey) {
   const p = state.config.models.providers[providerKey]
+  const existingApiKey = p.apiKey
+  const hasStructuredApiKey = existingApiKey && typeof existingApiKey === 'object' && !Array.isArray(existingApiKey)
+  // showModal 不返回 overlay，需要异步扫 document.body 给 ⓘ 按钮绑定 click（attachTermTooltips 内部已去重）
+  setTimeout(() => attachTermTooltips(document.body), 0)
   showModal({
     title: t('models.editProviderTitle', { name: providerKey }),
     fields: [
       { name: 'baseUrl', label: t('models.baseUrl'), value: p.baseUrl || '', hint: t('models.baseUrlHint') },
-      { name: 'apiKey', label: t('models.apiKey'), value: p.apiKey || '', hint: t('models.apiKeyEditHint') },
+      { name: 'apiKey', label: t('models.apiKey') + termHelpHtml('apikey'), value: hasStructuredApiKey ? '' : (p.apiKey || ''), hint: t('models.apiKeyEditHint') },
       {
         name: 'api', label: t('models.apiType'), type: 'select', value: p.api || 'openai-completions',
-        options: API_TYPES,
+        options: modelApiTypeOptions(p.api),
         hint: t('models.apiTypeHint'),
       },
     ],
     onConfirm: ({ baseUrl, apiKey, api: apiType }) => {
       pushUndo(state)
       p.baseUrl = baseUrl
-      p.apiKey = apiKey
+      p.apiKey = hasStructuredApiKey && !String(apiKey || '').trim() ? existingApiKey : apiKey
       p.api = apiType
       renderProviders(page, state)
       updateUndoBtn(page, state)
@@ -1003,7 +1408,7 @@ function editProvider(page, state, providerKey) {
   })
 }
 
-// 添加模型（带预设快捷选择）
+// 添加模型(带预设快捷选择)
 function addModel(page, state, providerKey) {
   const presets = MODEL_PRESETS[providerKey] || []
   const existingIds = (state.config.models.providers[providerKey].models || [])
@@ -1016,11 +1421,12 @@ function addModel(page, state, providerKey) {
     { name: 'id', label: t('models.modelId'), placeholder: t('models.modelIdPlaceholder'), hint: t('models.modelIdHint') },
     { name: 'name', label: t('models.displayName'), placeholder: t('models.displayNamePlaceholder'), hint: t('models.displayNameHint') },
     { name: 'contextWindow', label: t('models.contextLength'), placeholder: t('models.contextLengthPlaceholder'), hint: t('models.contextLengthHint') },
+    { name: 'contextTokens', label: t('models.contextTokensLabel'), placeholder: t('models.contextTokensPlaceholder'), hint: t('models.contextTokensHint') },
     { name: 'reasoning', label: t('models.isReasoning'), type: 'checkbox', value: false, hint: t('models.reasoningHint') },
   ]
 
   if (available.length) {
-    // 有预设可用，构建自定义弹窗
+    // 有预设可用,构建自定义弹窗
     const overlay = document.createElement('div')
     overlay.className = 'modal-overlay'
 
@@ -1058,7 +1464,7 @@ function addModel(page, state, providerKey) {
       autoSave(state)
     })
 
-    // 预设按钮：点击直接添加
+    // 预设按钮:点击直接添加
     overlay.querySelectorAll('.preset-btn').forEach(btn => {
       btn.onclick = () => {
         const preset = available.find(p => p.id === btn.dataset.mid)
@@ -1075,7 +1481,7 @@ function addModel(page, state, providerKey) {
       }
     })
   } else {
-    // 无预设，直接弹普通 modal
+    // 无预设,直接弹普通 modal
     showModal({
       title: t('models.addModelTitle', { provider: providerKey }),
       fields,
@@ -1091,7 +1497,7 @@ function addModel(page, state, providerKey) {
   }
 }
 
-// 构建表单字段 HTML（用于自定义弹窗）
+// 构建表单字段 HTML(用于自定义弹窗)
 function buildFieldsHtml(fields) {
   return fields.map(f => {
     if (f.type === 'checkbox') {
@@ -1136,9 +1542,19 @@ function doAddModel(state, providerKey, vals) {
     reasoning: !!vals.reasoning,
     input: ['text', 'image'],
   }
-  if (vals.contextWindow) model.contextWindow = parseInt(vals.contextWindow) || 0
+  const contextWindow = parseOptionalPositiveInteger(vals.contextWindow)
+  const contextTokens = parseOptionalPositiveInteger(vals.contextTokens)
+  if (contextWindow) model.contextWindow = contextWindow
+  if (contextTokens) model.contextTokens = contextTokens
   state.config.models.providers[providerKey].models.push(model)
   toast(t('models.modelAdded', { name: model.name }), 'success')
+}
+
+function parseOptionalPositiveInteger(value) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return null
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
 }
 
 // 编辑模型
@@ -1150,6 +1566,7 @@ function editModel(page, state, providerKey, idx) {
       { name: 'id', label: t('models.modelId'), value: m.id || '', hint: t('models.modelIdHint') },
       { name: 'name', label: t('models.displayNameLabel'), value: m.name || '', hint: t('models.displayNameHint') },
       { name: 'contextWindow', label: t('models.contextLengthLabel'), value: String(m.contextWindow || ''), hint: t('models.contextLengthHint') },
+      { name: 'contextTokens', label: t('models.contextTokensLabel'), value: String(m.contextTokens || ''), hint: t('models.contextTokensHint') },
       { name: 'reasoning', label: t('models.isReasoningLabel'), type: 'checkbox', value: !!m.reasoning, hint: t('models.reasoningHint') },
     ],
     onConfirm: (vals) => {
@@ -1158,7 +1575,12 @@ function editModel(page, state, providerKey, idx) {
       m.id = vals.id.trim()
       m.name = vals.name?.trim() || vals.id.trim()
       m.reasoning = !!vals.reasoning
-      if (vals.contextWindow) m.contextWindow = parseInt(vals.contextWindow) || 0
+      const contextWindow = parseOptionalPositiveInteger(vals.contextWindow)
+      const contextTokens = parseOptionalPositiveInteger(vals.contextTokens)
+      if (contextWindow) m.contextWindow = contextWindow
+      else delete m.contextWindow
+      if (contextTokens) m.contextTokens = contextTokens
+      else delete m.contextTokens
       renderProviders(page, state)
       renderDefaultBar(page, state)
       updateUndoBtn(page, state)
@@ -1183,7 +1605,16 @@ async function handleBatchDelete(section, page, state, providerKey) {
   const checked = [...section.querySelectorAll('.model-checkbox:checked')]
   if (!checked.length) { toast(t('models.batchSelectHint'), 'warning'); return }
   const ids = checked.map(cb => cb.dataset.modelId)
-  const yes = await showConfirm(t('models.confirmBatchDelete', { count: ids.length, ids: ids.join(', ') }))
+  const yes = await showConfirm({
+    title: t('models.batchDeleteTitle', { count: ids.length }),
+    message: t('models.confirmBatchDelete', { count: ids.length, ids: ids.join(', ') }),
+    impact: [
+      t('models.batchDeleteImpact'),
+      t('models.batchDeleteImpactConfig'),
+    ],
+    confirmText: t('models.batchDeleteBtn'),
+    cancelText: t('models.batchDeleteCancel'),
+  })
   if (!yes) return
   pushUndo(state)
   const provider = state.config.models.providers[providerKey]
@@ -1198,9 +1629,9 @@ async function handleBatchDelete(section, page, state, providerKey) {
   toast(t('models.batchDeleted', { count: ids.length }), 'info')
 }
 
-// 批量测试：勾选的模型，没勾选则测试全部（记录耗时和状态）
+// 批量测试:勾选的模型,没勾选则测试全部(记录耗时和状态)
 async function handleBatchTest(section, state, providerKey) {
-  // 如果正在测试，点击则终止
+  // 如果正在测试,点击则终止
   if (_batchTestAbort) {
     _batchTestAbort.abort = true
     toast(t('models.stoppingBatchTest'), 'warning')
@@ -1261,7 +1692,7 @@ async function handleBatchTest(section, state, providerKey) {
       renderProviders(page, state)
       renderDefaultBar(page, state)
     }
-    // 进度 toast
+    // 进度 toas
     const status = model?.testStatus === 'ok' ? '\u2713' : '\u2717'
     const latStr = model?.latency != null ? ` ${(model.latency / 1000).toFixed(1)}s` : ''
     toast(`${status} ${modelId}${latStr} (${ok + fail}/${ids.length})`, model?.testStatus === 'ok' ? 'success' : 'error')
@@ -1269,7 +1700,7 @@ async function handleBatchTest(section, state, providerKey) {
 
   // 恢复按钮
   _batchTestAbort = null
-  // 重新查找按钮（renderProviders 后 DOM 已更新）
+  // 重新查找按钮(renderProviders 后 DOM 已更新)
   const newSection = page?.querySelector(`[data-provider="${providerKey}"]`)
   const newBtn = newSection?.querySelector('[data-action="batch-test"]')
   if (newBtn) {
@@ -1279,7 +1710,7 @@ async function handleBatchTest(section, state, providerKey) {
   }
 
   const aborted = ctrl.abort
-  autoSave(state)
+  saveConfigOnly(state)
   if (aborted) {
     toast(t('models.batchTestAborted', { ok, fail, skip: ids.length - ok - fail }), 'warning')
   } else {
@@ -1291,7 +1722,7 @@ async function handleBatchTest(section, state, providerKey) {
 async function fetchRemoteModels(btn, page, state, providerKey) {
   const provider = state.config.models.providers[providerKey]
   btn.disabled = true
-  btn.textContent = t('models.qtcoolFetching')
+  btn.textContent = t('models.fetchingModels')
 
   try {
     const remoteIds = await api.listRemoteModels(provider.baseUrl, provider.apiKey || '', provider.api || 'openai-completions')
@@ -1371,18 +1802,31 @@ async function fetchRemoteModels(btn, page, state, providerKey) {
       renderDefaultBar(page, state)
       updateUndoBtn(page, state)
       autoSave(state)
-      toast(t('models.qtcoolAdded', { count: selected.length }), 'success')
+      toast(t('models.modelsAdded', { count: selected.length }), 'success')
     }
 
     filterInput.focus()
   } catch (e) {
     btn.disabled = false
     btn.textContent = t('models.fetchList')
-    toast(t('models.fetchFailed', { error: e }), 'error')
+    const errStr = String(e?.message || e)
+    // 服务商不支持 /models 接口 → 友好弹窗引导手动添加
+    if (errStr.includes('[NOT_SUPPORTED]') || errStr.includes('不支持自动获取')) {
+      const msg = errStr.replace('[NOT_SUPPORTED] ', '').replace('获取模型列表失败: ', '')
+      showConfirm(t('models.fetchNotSupported', { error: msg }), {
+        title: t('models.fetchNotSupportedTitle'),
+        confirmText: t('models.addModel').replace('+ ', ''),
+        cancelText: t('common.close'),
+      }).then(yes => {
+        if (yes) addModel(btn.closest('.page') || document.querySelector('.page'), { config: state.config, save: state.save }, providerKey)
+      })
+    } else {
+      toast(t('models.fetchFailed', { error: errStr }), 'error')
+    }
   }
 }
 
-// 测试模型连通性（记录耗时和状态）
+// 测试模型连通性(记录耗时和状态)
 async function testModel(btn, state, providerKey, idx) {
   const provider = state.config.models.providers[providerKey]
   const model = provider.models[idx]
@@ -1403,13 +1847,13 @@ async function testModel(btn, state, providerKey, idx) {
       model.testStatus = 'ok'
       delete model.testError
     }
-    // 包含 ⚠ 的是非致命错误（429 等），拆分显示
+    // 包含 ⚠ 的是非致命错误(429 等),拆分显示
     if (reply.startsWith('⚠')) {
       const lines = reply.split('\n')
       const summary = lines[0]
       const detail = lines.slice(1).join('\n').trim()
       if (detail) {
-        const detailHtml = detail.replace(/</g, '&lt;').replace(/(https?:\/\/[^\s,，。；）)'"&]+)/g, '<a href="$1" target="_blank" style="color:var(--primary);text-decoration:underline">$1</a>')
+        const detailHtml = detail.replace(/</g, '&lt;').replace(/(https?:\/\/[^\s，。;））'"&]+)/g, '<a href="$1" target="_blank" style="color:var(--primary);text-decoration:underline">$1</a>')
         toast(`<strong>${modelId}</strong> ${summary.replace(/</g, '&lt;')}<br><span style="font-size:11px;line-height:1.5;word-break:break-all">${detailHtml}</span>`, 'warning', { duration: 10000, html: true })
       } else {
         toast(`${modelId} ${summary}`, 'warning', { duration: 6000 })
@@ -1435,7 +1879,7 @@ async function testModel(btn, state, providerKey, idx) {
       renderProviders(page, state)
       renderDefaultBar(page, state)
     }
-    // 持久化测试结果（仅保存，不重启 Gateway）
+    // 持久化测试结果(仅保存,不重启 Gateway)
     saveConfigOnly(state)
   }
 }

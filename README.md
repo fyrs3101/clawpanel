@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  内置 AI 助手的 OpenClaw & Hermes Agent 管理面板 — 多引擎 AI 框架管理
+  内置 AI 助手的多引擎 Agent 管理面板（OpenClaw、Hermes、DSH、OpenCode、Pi）
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 功能全景">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 模型配置演示">
 </p>
 
 <p align="center">
@@ -37,35 +37,74 @@
   </a>
 </p>
 
-ClawPanel 是支持多 AI Agent 框架的可视化管理面板，目前支持 [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation) 和 [Hermes Agent](https://github.com/nousresearch/hermes-agent) 双引擎。**内置智能 AI 助手**，帮你一键安装、自动诊断配置、排查问题、修复错误。8 大工具 + 4 种模式 + 交互式问答，从新手到老手都能轻松管理。
+ClawPanel 是支持多 AI Agent 框架的可视化管理面板，目前支持 [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode) 和实验版 [Pi](https://github.com/earendil-works/pi)。**内置智能 AI 助手**，帮你一键安装、自动诊断配置、排查问题、修复错误。8 大工具 + 4 种模式 + 交互式问答，从新手到老手都能轻松管理。
 
-> 🌐 **官网**: [claw.qt.cool](https://claw.qt.cool/)  |  📦 **下载**: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **官网**: [claw.qt.cool](https://claw.qt.cool/)  |  📦 **下载**: [官网下载中心](https://claw.qt.cool/download)  |  📚 **文档**: [文档导航](docs/index.md)  |  备用: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)  |  国内镜像: [AtomGit](https://atomgit.com/qingchencloud/clawpanel)
 
-### 🎁 晴辰云 AI 接口
+## 🧪 DeepSeek Harness：面板内完成配置与实际操作
 
-> 内部技术测试平台，面向部分用户开放体验。签到领额度，邀请得更多。
+- **受管运行时** — 在“运行与配置”页面安装、启动、停止和卸载固定验收版本，不污染全局 npm 环境；稳定版默认使用 `0.2.2-rc.1`，可显式安装 `0.2.1-alpha.4` 预览候选版并随时切回稳定版。
+- **独立工作台** — 通过左侧“工作台”进入完整 DSH Web 界面，直接对话、选择工作区、切换模型和管理会话。
+- **统一模型渠道** — 将 Provider、API Key、上下文窗口、输出上限和默认模型从 ClawPanel 同步到 DSH，并回读确认结果。
+- **Web/headless 安全内嵌** — DSH 保持回环监听，远程 Web 版通过短期令牌和沙箱代理使用完整界面，无需额外开放公网端口。
+
+## ✨ Hermes Agent：会话、记忆、人格与工具全景管理
 
 <p align="center">
-  <a href="https://gpt.qt.cool"><img src="https://img.shields.io/badge/🔑 晴辰云 AI-gpt.qt.cool-6366f1?style=for-the-badge" alt="晴辰云 AI"></a>
+  <a href="docs/hermes-agent.md">
+    <img src="docs/h00.png" width="880" alt="Hermes Agent 控制台">
+  </a>
 </p>
 
-- **签到领测试额度** — 每日签到 + 邀请好友，持续获取测试额度
-- **兼容 OpenAI 接口** — 无缝对接 OpenClaw，即开即用
-- **资源策略** — 限速 + 请求上限，高峰期可能排队
-- **模型可用性** — 模型/接口以实际页面为准，可能灰度或版本切换
+<p align="center">
+  <strong>把 Agent 从一次性聊天窗口，升级为可持续运营的智能体系统。</strong><br>
+  <a href="docs/hermes-agent.md"><strong>查看 Hermes Agent 图文指南 →</strong></a>
+</p>
 
-配合 OpenClaw 使用：在 [gpt.qt.cool](https://gpt.qt.cool) 注册并签到领取测试额度，获取 API Key 后，初始化 OpenClaw 时选择 **OpenAI Compatible** 提供商，填入地址和 Key 即可使用。
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/h00.png"><img src="docs/h00.png" alt="Hermes Agent 控制台"></a><br>
+      <strong>控制台总览</strong><br>
+      <sub>查看运行状态、入口能力和主要管理模块。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/h01.png"><img src="docs/h01.png" alt="Hermes Agent 长期记忆"></a><br>
+      <strong>长期记忆</strong><br>
+      <sub>Notes / User Profile / Soul 三份 Markdown 沉淀上下文。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/h02.png"><img src="docs/h02.png" alt="Hermes Agent 会话与消息流"></a><br>
+      <strong>会话与消息流</strong><br>
+      <sub>追踪对话过程、上下文质量和真实运行表现。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/h03.png"><img src="docs/h03.png" alt="Hermes Agent 工具与运行细节"></a><br>
+      <strong>工具与运行细节</strong><br>
+      <sub>定位工具调用、运行步骤和 Agent 执行链路。</sub>
+    </td>
+  </tr>
+</table>
 
-> ⚠️ **合规与责任边界**：本平台仅提供技术测试，禁止用于违法违规、绕过安全机制等用途。违规将限制访问并保留处置权。妥善保管 API Key，勿在截图/日志/代码库中泄露。具体规则以平台最新政策与页面展示为准。
+- **长期记忆可视化** — 在线编辑 Notes、User Profile、Soul，让事实、偏好与人格持续沉淀。
+- **会话可运营** — 统一查看对话、消息流、运行状态和工具调用细节。
+- **人格可维护** — 把 Agent 的表达风格、价值观和偏好固化为可编辑资产。
+- **渠道可扩展** — 面向 QQ、Telegram、Discord 等外部渠道集中管理连接能力。
+
+### 🌐 官网账号与官方模型
+
+[claw.qt.cool](https://claw.qt.cool) 是 ClawPanel 的官方网站。桌面客户端连接官网账号后，可在内置助手使用**官方模型**。在「官网账户」可将模型接入 OpenClaw 的普通模型列表，或为 Hermes、DeepSeek Harness、OpenCode 和 Pi 配置独立官方通道，无需自备 API Key；账户积分、使用记录与邀请奖励统一在官网管理。自有 Key 与本地配置保持独立，可随时切换，也可跳过登录直接使用自有 Key。
 
 ### 🔥 开发板 / 嵌入式设备支持
 
 ClawPanel 提供**纯 Web 版部署模式**（零 GUI 依赖），天然兼容 ARM64 开发板和嵌入式设备：
 
 - **Orange Pi / 树莓派 / RK3588** 等 ARM64 板子 — `npm run serve` 即可运行
-- **Docker ARM64 镜像** — `docker run ghcr.io/qingchencloud/openclaw:latest` 开箱即用
+- **Docker ARM64** — 使用仓库 Dockerfile 本地构建，详见 [ARM 部署指南](docs/armbian-deploy.md)
 - **Armbian / Debian / Ubuntu Server** — 一键部署脚本自动检测架构
-- 无需 Rust / Tauri / 图形界面，**只要有 Node.js 18+ 就能跑**
+- 无需 Rust / Tauri / 图形界面；基础 Web 后端需要 **Node.js 18+**，完整引擎部署推荐 Node.js 24.16.0+（24.x），运行 OpenClaw Gateway 时会按已安装版本的 `engines.node` 自动检测
 
 > 📖 详见 [Armbian 部署指南](docs/armbian-deploy.md) | [Web 版开发说明](#web-开发版无需-rusttauri)
 
@@ -97,6 +136,8 @@ ClawPanel 提供**纯 Web 版部署模式**（零 GUI 依赖），天然兼容 A
 <p align="center">
   <a href="https://discord.gg/U9AttmsNHh"><strong>Discord</strong></a>
   &nbsp;·&nbsp;
+  <a href="https://t.me/clawpanel"><strong>Telegram 群</strong></a>
+  &nbsp;·&nbsp;
   <a href="https://yb.tencent.com/gp/i/IIGXzcMcdh84"><strong>元宝派</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qingchencloud/clawpanel/discussions"><strong>Discussions</strong></a>
@@ -108,7 +149,7 @@ ClawPanel 提供**纯 Web 版部署模式**（零 GUI 依赖），天然兼容 A
 
 ## 下载安装
 
-前往 [Releases](https://github.com/qingchencloud/clawpanel/releases/latest) 页面下载最新版本，根据你的系统选择对应安装包：
+前往 [官网下载中心](https://claw.qt.cool/download) 下载最新版本。页面会自动识别系统，也可以手动选择 Windows、macOS 或 Linux 安装包；GitHub Releases 作为备用下载入口保留。
 
 ### macOS
 
@@ -151,13 +192,17 @@ ClawPanel 提供**纯 Web 版部署模式**（零 GUI 依赖），天然兼容 A
 
 ### Linux 服务器（Web 版）
 
-没有桌面环境？一键部署 ClawPanel Web 版，通过浏览器远程管理 OpenClaw：
+没有桌面环境？一键部署 ClawPanel Web 版，通过浏览器远程管理多个引擎：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/scripts/linux-deploy.sh | bash
 ```
 
-部署完成后访问 `http://服务器IP:1420`，功能与桌面版一致。
+部署脚本的新安装默认使用官方稳定版 OpenClaw；如需汉化版可显式执行
+`curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/scripts/linux-deploy.sh | OPENCLAW_SOURCE=chinese bash`。
+部署完成后访问 `http://服务器IP:1420`，再在左侧选择需要的引擎。模型测试、工作目录和引擎进程都在服务器上执行；各引擎不保证功能完全相同。
+
+也可以从 GitHub Release 下载 `web-x.y.z.zip` 完整 Web 服务端包。升级时必须整体替换前端与 Node 后端并重启服务；`frontend-hot-update-x.y.z.zip` 只供桌面端热更新，不能用于 Web 服务器部署。
 
 📖 详细教程见 [Linux 部署指南](docs/linux-deploy.md)
 
@@ -166,11 +211,11 @@ curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/script
 ```bash
 docker run -d --name clawpanel --restart unless-stopped \
   -p 1420:1420 -v clawpanel-data:/root/.openclaw \
-  node:22-slim \
+  node:24.16.0-slim \
   sh -c "apt-get update && apt-get install -y git && \
-    npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com && \
+    npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com && \
     git clone https://github.com/qingchencloud/clawpanel.git /app && \
-    cd /app && npm install && npm run build && npm run serve"
+    cd /app && npm ci && npm run build && npm run serve"
 ```
 
 📖 详细教程见 [Docker 部署指南](docs/docker-deploy.md)（含 Compose、自定义镜像、Nginx 反向代理等）
@@ -181,13 +226,14 @@ ClawPanel 提供多种升级方式，根据你的安装方式选择对应方案�
 
 ### macOS / Windows 桌面版升级
 
-桌面版内置**自动更新机制**，新版本发布后会自动提示升级：
+桌面版会通过官网 API 检查新版本。发现新版本后，面板会推荐适合当前系统的完整安装包：
 
 1. 打开 ClawPanel，如有新版本会弹出升级提示
-2. 点击「立即升级」，等待下载完成后自动安装重启
-3. 也可前往「关于」页面手动检查更新
+2. 点击「下载推荐安装包」，浏览器会从官网镜像下载文件
+3. 退出 ClawPanel，按系统安装器提示覆盖安装
+4. 也可前往「关于」页面手动检查更新
 
-> **手动升级**：如果自动更新失败，可前往 [Releases](https://github.com/qingchencloud/clawpanel/releases/latest) 下载最新安装包，覆盖安装即可。数据不会丢失。
+> **手动升级**：如果官网下载失败，可前往 [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest) 下载最新安装包，覆盖安装即可。数据不会丢失。
 
 ### Linux 桌面版升级
 
@@ -201,26 +247,41 @@ ClawPanel 提供多种升级方式，根据你的安装方式选择对应方案�
 
 **方式一：一键升级脚本（推荐）**
 
+系统级安装（`/opt/clawpanel`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/scripts/linux-deploy.sh | sudo bash
+```
+
+普通用户安装（`~/.local/share/clawpanel`）：
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/scripts/linux-deploy.sh | bash
 ```
 
-脚本会自动检测已有安装，拉取最新代码并重新构建。
+脚本会读取已有 systemd 服务的实际工作目录，使用 `git pull --ff-only` 拉取代码，重新构建并重启服务。Git 拉取失败、本地存在未提交修改或权限模式不匹配时会明确报错并停止，不会继续用旧源码构建。
 
 **方式二：手动升级**
 
 ```bash
 cd /opt/clawpanel  # 替换为实际安装目录
-git pull origin main
-npm install
+git status --short  # 有输出时先处理本地修改
+git pull --ff-only origin main
+npm ci
 npm run build
+node -p "require('./package.json').version"  # 应输出最新版本
 sudo systemctl restart clawpanel
 ```
 
+普通用户服务将最后一行替换为 `systemctl --user restart clawpanel`。升级后如果浏览器仍显示旧版本，请使用 `Ctrl+F5` 强制刷新。
+
+> **重要**：Web 版不能只覆盖 `dist/`。页面前端、`scripts/dev-api.js` 和 WebSocket 代理必须保持同一版本；新版会在 `/__api/health` 自动核对前后端版本，不一致时会停止加载并提示安装完整 Web 包。
+
 > **升级 OpenClaw**：面板和 OpenClaw 版本需要匹配。可在「服务管理」页面一键升级，或手动执行：
 > ```bash
-> sudo npm install -g @qingchencloud/openclaw-zh@latest --registry https://registry.npmmirror.com
+> sudo npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com
 > ```
+> 汉化版仍可显式安装：`sudo npm install -g @qingchencloud/openclaw-zh@2026.11.5-zh.1 --registry https://registry.npmmirror.com`。
 
 ### Docker 升级
 
@@ -242,17 +303,17 @@ docker rm clawpanel
 # 重新启动新容器
 docker run -d --name clawpanel --restart unless-stopped \
   -p 1420:1420 -v clawpanel-data:/root/.openclaw \
-  node:22-slim \
+  node:24.16.0-slim \
   sh -c "apt-get update && apt-get install -y git && \
-    npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com && \
+    npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com && \
     git clone https://github.com/qingchencloud/clawpanel.git /app && \
-    cd /app && npm install && npm run build && npm run serve"
+    cd /app && npm ci && npm run build && npm run serve"
 ```
 
 **仅升级容器内的 OpenClaw**
 
 ```bash
-docker exec -it clawpanel npm install -g @qingchencloud/openclaw-zh@latest --registry https://registry.npmmirror.com
+docker exec -it clawpanel npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com
 ```
 
 ### macOS / Windows Web 版升级
@@ -365,17 +426,20 @@ docker rmi $(docker images --filter "reference=*clawpanel*" -q) 2>/dev/null
 ## 功能特性
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="功能矩阵">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 模型配置演示">
 </p>
 
 - **🤖 AI 助手（全新·重磅）** — 内置独立 AI 助手，4 种操作模式 + 8 大工具 + 交互式问答，详见下方 [AI 助手亮点](#-ai-助手亮点)
-- **🧩 多引擎架构** — 同时支持 OpenClaw 和 Hermes Agent 双引擎，自由切换，各自独立管理
+- **🧩 多引擎架构** — 支持 OpenClaw、Hermes Agent、DeepSeek Harness、OpenCode，以及实验版 Pi；自由切换，各自独立管理
+- **π Pi 实验工作台** — 独立安装与会话管理、统一模型渠道、流式回复及逐次工具审批；不依赖 OpenClaw Gateway。[使用说明与验收边界](docs/pi-integration.md)
+- **🧪 DeepSeek Harness 工作台** — 面板内完成受管安装、模型渠道同步和完整 DSH Web 操作，无需另开页面或额外开放端口
 - **🤖 Hermes Agent 对话** — 内置 Hermes Agent 聊天界面，支持工具调用可视化、文件系统访问开关、SSE 流式输出
 - **🖼️ 图片识别** — 粘贴截图或拖拽图片，AI 自动识别分析，支持多模态图文混排对话
 - **仪表盘** — 系统概览，服务状态实时监控，快捷操作
-- **服务管理** — OpenClaw / Hermes Gateway 启停控制、版本检测与一键升级、配置备份与还原
+- **服务管理** — OpenClaw / Hermes Gateway 与 DeepSeek Harness 受管运行时启停控制、版本检测、配置备份与还原
 - **模型配置** — 多服务商管理、模型增删改查、批量连通性测试、延迟检测、拖拽排序、自动保存+撤销
 - **网关配置** — 端口、访问权限（本机/局域网）、认证 Token、Tailscale 组网
+- **运行时管理** — OpenClaw Gateway 以及 DSH、OpenCode、Pi 独立运行时的状态、版本和生命周期控制
 - **消息渠道** — 统一管理 Telegram、Discord、飞书、钉钉、QQ 等消息接入，支持同平台多 Agent 绑定
 - **通信与自动化** — 消息设置、广播策略、斜杠命令、Webhook、执行审批转发等高级配置
 - **使用情况** — Token 用量、API 费用、热门模型/服务商/工具排行、每日用量图表
@@ -384,14 +448,13 @@ docker rmi $(docker images --filter "reference=*clawpanel*" -q) 2>/dev/null
 - **定时任务** — Cron 定时执行，支持多渠道投递
 - **日志查看** — 多日志源实时查看与关键词搜索
 - **记忆管理** — 记忆文件查看/编辑、分类管理、ZIP 导出、Agent 切换
-- **晴辰云 AI 接口** — 内部技术测试平台，兼容 OpenAI 接口，签到领测试额度
 - **扩展工具** — cftunnel 内网穿透管理、ClawApp 状态监控
 - **关于** — 版本信息、社群入口、相关项目链接、一键升级
 
 ## 功能截图
 
 <p align="center">
-  <img src="docs/quick-stats.gif" width="800" alt="ClawPanel 数据概览">
+  <img src="docs/quick-stats.gif" width="800" alt="模型配置与渠道管理（隔离演示）">
 </p>
 
 <p align="center">
@@ -405,9 +468,9 @@ docker rmi $(docker images --filter "reference=*clawpanel*" -q) 2>/dev/null
 <p align="center"><em>仪表盘 — Gateway / 隧道 / 服务实时状态，版本信息、Agent 数量、模型池一屏掌握</em></p>
 
 <p align="center">
-  <img src="docs/02.png" width="800" alt="AI 助手设置 — 公益 AI 接口">
+  <img src="docs/02.png" width="800" alt="助手设置 — 模型、工具、人设与知识库">
 </p>
-<p align="center"><em>⚙️ AI 设置 — 独立模型配置 + 公益 AI 接口一键接入，GPT-5 全系列免费可用</em></p>
+<p align="center"><em>⚙️ 助手设置 — 模型、工具、人设与知识库</em></p>
 
 <p align="center">
   <img src="docs/05.png" width="800" alt="AI 助手人设 — Agent 灵魂">
@@ -569,7 +632,7 @@ clawpanel/
 
 ### 前置条件
 
-- [Node.js](https://nodejs.org/) >= 18
+- [Node.js](https://nodejs.org/) >= 18 可构建基础前端；完整引擎开发与验收推荐 Node.js 24.16.0+（24.x）
 - [Rust](https://www.rust-lang.org/tools/install) (stable)
 - Tauri v2 系统依赖（参考 [Tauri 官方文档](https://v2.tauri.app/start/prerequisites/)）
 
@@ -579,6 +642,12 @@ clawpanel/
 git clone https://github.com/qingchencloud/clawpanel.git
 cd clawpanel
 npm install
+```
+
+国内网络可使用 AtomGit 镜像：
+
+```bash
+git clone https://atomgit.com/qingchencloud/clawpanel.git
 ```
 
 #### macOS / Linux
@@ -653,7 +722,7 @@ npm run serve
 # 默认监听 0.0.0.0:1420，支持 --port 和 --host 参数
 ```
 
-Web 版功能与桌面版一致，后端通过 `scripts/dev-api.js` 调用本机 OpenClaw CLI 实现。
+Web 版通过 Node.js 后端调用服务器上的 CLI 和受管运行时；各引擎能力不同，模型渠道保存后需要显式同步到目标引擎。详细边界见 [多引擎与模型渠道](docs/engines-and-models.md)。
 
 > **ARM/Armbian 用户**：Web 模式天然兼容 ARM64 设备，详见 [Armbian 部署指南](docs/armbian-deploy.md)。
 
@@ -667,13 +736,13 @@ Web 版功能与桌面版一致，后端通过 `scripts/dev-api.js` 调用本机
 
 - ✅ **Node.js** — 自动检测，未安装时提供一键安装
 - ✅ **Git** — 自动检测并配置 HTTPS 模式（解决 SSH 不通问题）
-- ✅ **OpenClaw** — 一键安装，可选汉化版或原版
+- ✅ **引擎运行时** — 在左侧选择 OpenClaw、Hermes、DSH、OpenCode 或 Pi，按引擎页面完成安装
 
 > 所有步骤均有绿色勾标记，全部通过后点击「前往模型配置」。
 
 ### 2. 配置 AI 模型
 
-进入**模型配置**页面，添加至少一个 AI 服务商：
+进入**通用 → 模型渠道**页面，添加至少一个 AI 服务商。保存后，点击对应按钮显式同步到目标引擎：
 
 | 服务商 | 获取 API Key |
 |--------|-------------|
@@ -685,25 +754,25 @@ Web 版功能与桌面版一致，后端通过 `scripts/dev-api.js` 调用本机
 
 填入 `Base URL` 和 `API Key`，点击「测试连接」确认可用，然后保存。
 
-### 3. 启动 Gateway
+### 3. 启动运行时
 
-前往**服务管理**页面，点击「启动」按钮启动 Gateway。状态变为绿色即可。
+OpenClaw 前往**服务管理**页面，点击「启动」按钮启动 Gateway。DSH、OpenCode 和 Pi 在各自引擎的「运行与配置」页面独立启停。
 
-> Gateway 是 OpenClaw 的核心服务，负责处理 AI 对话请求。
+> Gateway 是 OpenClaw 的核心服务。其他引擎有自己的本地运行时，不共享 Gateway 生命周期。
 
 ### 4. 开始聊天
 
-前往**实时聊天**页面，选择模型后即可开始对话。支持流式输出、Markdown 渲染、多模态图片识别。
+前往 OpenClaw 的**实时聊天**，或进入其他引擎的**工作台**，选择模型后发送一条完整测试消息。各引擎的会话、项目和权限彼此独立。
 
 ---
 
 ## Web 版部署指南
 
-Web 版适用于 Linux 服务器（无桌面环境），通过浏览器远程管理 OpenClaw。
+Web 版适用于 Linux 服务器（无桌面环境），通过浏览器远程管理多个引擎。模型测试、工作目录和引擎进程都在运行 ClawPanel 的服务器上执行。
 
 ### 环境要求
 
-- **Node.js** >= 18（推荐 22 LTS）
+- **Node.js** 推荐 24.16.0+（24.x）；面板会按已安装 OpenClaw 的 `engines.node` 检测兼容性，当前官方稳定版 2026.11.5 要求 `>=24.16.0 <25 || >=26.1.0`
 - **Git**（用于 OpenClaw 依赖安装）
 - **端口** 1420（ClawPanel）+ 18789（Gateway）
 
@@ -826,7 +895,7 @@ open /Applications/ClawPanel.app
 1. 以管理员身份运行 ClawPanel
 2. 或打开 PowerShell（管理员）手动安装：
    ```powershell
-   npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com
+   npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com
    ```
 3. 如果仍报错，清理 npm 缓存：`npm cache clean --force`
 
@@ -847,14 +916,14 @@ git config --global url."https://github.com/".insteadOf git@github.com:
 
 ```powershell
 npm cache clean --force
-npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com
+npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com
 ```
 
 ### 安装后 Node.js 检测不到（Windows）
 
-安装 Node.js 后需要**重启 ClawPanel**，新的 PATH 环境变量才能生效。
+安装 Node.js 后点击「重新检测」即可；如果仍显示旧版本，再重启 ClawPanel 或检查 PATH 优先级。
 
-如果安装在非默认路径（如 `D:\nodejs`、`F:\AI\Node`），请确认该目录已加入系统 PATH 环境变量。**v0.4.2+ 已自动扫描常见安装路径。**
+如果安装在非默认路径（如 `D:\nodejs`、`F:\AI\Node`），可以在设置向导中使用「自动扫描」或手动填写 Node.js 安装目录。面板会校验该 Node.js 是否满足当前 OpenClaw 要求，版本过低的路径不会保存。
 
 ### Gateway 启动失败
 
@@ -902,11 +971,34 @@ sudo systemctl restart clawpanel  # 或 pm2 restart clawpanel
 3. 飞书：私聊测试需在「工作台」搜索机器人名称；群聊需通过「群设置 → 智能群助手」添加
 4. 钉钉：消息接收模式必须选择 **Stream 模式**
 
+### 旧版前端热更新残留 / 想回退到内嵌版本
+
+新版 ClawPanel 的主更新方式是下载完整安装包并覆盖安装。前端热更新目录仅用于兼容旧版本残留资源和回滚处理；如果你曾经使用过旧版热更新，相关文件会存储在：
+
+| 系统 | 路径 |
+|------|------|
+| Windows | `%USERPROFILE%\.openclaw\clawpanel\web-update\` |
+| macOS / Linux | `~/.openclaw/clawpanel/web-update/` |
+
+如果界面显示异常或想回退到安装包自带的内嵌前端，删除该目录后重启即可：
+
+```bash
+# macOS / Linux
+rm -rf ~/.openclaw/clawpanel/web-update
+
+# Windows PowerShell
+Remove-Item -Recurse -Force "$env:USERPROFILE\.openclaw\clawpanel\web-update"
+```
+
+重启 ClawPanel 后将自动使用内嵌的前端资源。
+
 ## 相关项目
 
 | 项目 | 说明 |
 |------|------|
 | [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation) | AI Agent 框架 |
+| [Hermes Agent](https://github.com/nousresearch/hermes-agent) | 多渠道智能体与长期运行框架 |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | DeepSeek Agent Harness 与原生 Web 工作台 |
 | [ClawApp](https://github.com/qingchencloud/clawapp) | 跨平台移动聊天客户端 |
 | [cftunnel](https://github.com/qingchencloud/cftunnel) | Cloudflare Tunnel 内网穿透工具 |
 

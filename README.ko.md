@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  AI 어시스턴트 내장 OpenClaw & Hermes Agent 관리 패널 — 멀티엔진 AI 프레임워크 관리
+  AI 어시스턴트가 내장된 멀티엔진 AI Agent 관리 패널 — OpenClaw, Hermes, DSH, OpenCode, Pi
 </p>
 
 <p align="center">
@@ -25,34 +25,23 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 기능 쇼케이스">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 모델 설정 데모">
 </p>
 
-ClawPanel은 여러 AI Agent 프레임워크를 지원하는 시각적 관리 패널으로, 현재 [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation) 및 [Hermes Agent](https://github.com/nousresearch/hermes-agent) 듀얼 엔진을 지원합니다. **지능형 AI 어시스턴트를 내장**하여 원클릭 설치, 자동 설정 진단, 문제 해결 및 오류 수정을 지원합니다. 8개 도구 + 4가지 모드 + 대화형 Q&A로 초보자부터 전문가까지 쉽게 관리할 수 있습니다.
+ClawPanel은 여러 AI Agent 프레임워크를 관리하는 시각적 패널로, [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), 실험 버전 [Pi](https://github.com/earendil-works/pi)를 지원합니다. **지능형 AI 어시스턴트를 내장**하여 설치, 설정 진단 및 문제 해결을 지원합니다.
 
-> 🌐 **웹사이트**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **다운로드**: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **웹사이트**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **다운로드**: [공식 다운로드 센터](https://claw.qt.cool/download) | 예비: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
 
-### 🎁 칭천클라우드 AI API
+### 🌐 공식 웹사이트 계정과 공식 모델
 
-> 내부 기술 테스트 플랫폼, 일부 사용자에게 개방. 매일 출석하여 크레딧 획득.
-
-<p align="center">
-  <a href="https://gpt.qt.cool"><img src="https://img.shields.io/badge/🔑 QingchenCloud AI-gpt.qt.cool-6366f1?style=for-the-badge" alt="QingchenCloud AI"></a>
-</p>
-
-- **매일 출석 크레딧** — 출석 + 친구 초대로 테스트 크레딧 획득
-- **OpenAI 호환 API** — OpenClaw와 원활한 통합
-- **리소스 정책** — 속도 제한 + 요청 상한, 피크 시간대 대기열 가능
-- **모델 가용성** — 모델/API는 실제 페이지 표시 기준, 버전 전환 가능
-
-> ⚠️ **준수 사항**: 기술 테스트 전용. 불법 사용이나 보안 메커니즘 우회는 금지됩니다. API Key를 안전하게 관리하세요. 규칙은 최신 플랫폼 정책을 따릅니다.
+[claw.qt.cool](https://claw.qt.cool)은 ClawPanel의 공식 웹사이트입니다. 웹사이트 계정을 연결하면 내장 어시스턴트와 각 엔진에서 **공식 모델**을 별도의 API 키 없이 사용할 수 있습니다. 크레딧, 사용 기록, 초대 보상은 웹사이트에서 관리됩니다. 자체 키와 로컬 설정은 그대로 독립적으로 유지되며 언제든 전환할 수 있고, 로그인을 건너뛰고 자체 키를 계속 사용할 수도 있습니다.
 
 ### 🔥 개발 보드 / 임베디드 디바이스 지원
 
 - **Orange Pi / Raspberry Pi / RK3588** — `npm run serve`로 실행
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — 아키텍처 자동 감지
-- Rust / Tauri / GUI 불필요 — **Node.js 18+만 있으면 실행 가능**
+- Rust / Tauri / GUI가 필요하지 않습니다. 기본 Web은 **Node.js 18+**, 전체 엔진 검증에는 Node.js 24.16.0+ (24.x)를 권장하며 OpenClaw는 설치된 버전의 `engines.node` 요구사항으로 검사합니다.
 
 ## 커뮤니티
 
@@ -60,6 +49,8 @@ AI Agent에 열정적인 개발자와 사용자 커뮤니티 — 함께하세요
 
 <p align="center">
   <a href="https://discord.gg/U9AttmsNHh"><strong>Discord</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://t.me/clawpanel"><strong>Telegram</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qingchencloud/clawpanel/discussions"><strong>Discussions</strong></a>
   &nbsp;·&nbsp;
@@ -69,7 +60,7 @@ AI Agent에 열정적인 개발자와 사용자 커뮤니티 — 함께하세요
 ## 기능
 
 - **🤖 AI 어시스턴트 (신규)** — 내장 AI 어시스턴트, 4가지 모드 + 8개 도구 + 대화형 Q&A
-- **🧩 멀티엔진 아키텍처** — OpenClaw 및 Hermes Agent 듀얼 엔진 지원, 자유롭게 전환, 각각 독립 관리
+- **🧩 멀티엔진 아키텍처** — OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode 및 실험 버전 Pi를 지원하며 자유롭게 전환하고 독립적으로 관리
 - **🤖 Hermes Agent 채팅** — 내장 Hermes Agent 채팅 인터페이스, 도구 호출 시각화, 파일 시스템 액세스 토글, SSE 스트리밍
 - **🖼️ 이미지 인식** — 스크린샷 붙여넣기 또는 이미지 드래그로 AI 자동 분석
 - **대시보드** — 시스템 개요, 실시간 서비스 모니터링, 빠른 작업
@@ -84,13 +75,12 @@ AI Agent에 열정적인 개발자와 사용자 커뮤니티 — 함께하세요
 - **예약 작업** — Cron 기반 예약 실행, 멀티 채널 배달
 - **로그 뷰어** — 멀티 소스 실시간 로그 및 키워드 검색
 - **메모리 관리** — 메모리 파일 보기/편집, ZIP 내보내기, Agent 전환
-- **칭천클라우드 AI API** — 내부 테스트 플랫폼, OpenAI 호환
 - **확장 도구** — cftunnel 터널 관리, ClawApp 상태 모니터링
 - **정보** — 버전 정보, 커뮤니티 링크, 관련 프로젝트
 
 ## 다운로드 및 설치
 
-[Releases](https://github.com/qingchencloud/clawpanel/releases/latest)에서 최신 버전 다운로드:
+[공식 다운로드 센터](https://claw.qt.cool/download)에서 최신 버전을 받으세요. GitHub Releases는 예비 다운로드 경로입니다:
 
 | 플랫폼 | 설치 파일 |
 |--------|----------|
@@ -110,11 +100,11 @@ curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/script
 ```bash
 docker run -d --name clawpanel --restart unless-stopped \
   -p 1420:1420 -v clawpanel-data:/root/.openclaw \
-  node:22-slim \
+  node:24.16.0-slim \
   sh -c "apt-get update && apt-get install -y git && \
-    npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com && \
+    npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com && \
     git clone https://github.com/qingchencloud/clawpanel.git /app && \
-    cd /app && npm install && npm run build && npm run serve"
+    cd /app && npm ci && npm run build && npm run serve"
 ```
 
 ## 빠른 시작

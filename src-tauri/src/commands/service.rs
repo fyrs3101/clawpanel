@@ -2,10 +2,9 @@
 ///
 /// 检测策略（跨平台统一）：
 ///   1. TCP 连 127.0.0.1:{port}，超时 1.5s
-///   2. 连通 → 认为 Gateway 在运行
+///   2. 连通 → 认为 Gateway 在运行，并尽量解析监听 PID
 ///
-/// 不依赖任何系统命令（无 netstat / PowerShell / launchctl / openclaw health），
-/// 无权限问题，逻辑一致。
+/// 系统命令仅作为 PID 增强信息来源；命令不可用时不影响运行状态判断。
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -122,6 +121,88 @@ fn gateway_owner_pid_needs_refresh(owner: &GatewayOwnerRecord, pid: Option<u32>)
         && matches!(pid, Some(current_pid) if owner.pid != Some(current_pid))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_ss_listen_pid_output(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let Some(idx) = line.find("pid=") else {
+            continue;
+        };
+        let digits: String = line[idx + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(pid) = digits.parse::<u32>() {
+            if pid > 0 {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn parse_lsof_pid_output(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        line.split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|pid| *pid > 0)
+    })
+}
+
+#[cfg(test)]
+mod gateway_pid_parse_tests {
+    use super::{
+        parse_lsof_pid_output, parse_ss_listen_pid_output, read_file_excerpt_since,
+        should_preserve_plugin_config_on_generic_strip,
+    };
+
+    #[test]
+    fn parses_linux_ss_listener_pid() {
+        let output = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n\
+LISTEN 0      511        127.0.0.1:18789      0.0.0.0:*    users:((\"node\",pid=4242,fd=23))";
+
+        assert_eq!(parse_ss_listen_pid_output(output), Some(4242));
+    }
+
+    #[test]
+    fn parses_lsof_listener_pid() {
+        assert_eq!(parse_lsof_pid_output("4242\n"), Some(4242));
+        assert_eq!(parse_lsof_pid_output("not-a-pid\n4242\n"), Some(4242));
+    }
+
+    #[test]
+    fn generic_config_strip_preserves_parallel_plugin_config() {
+        assert!(should_preserve_plugin_config_on_generic_strip("parallel"));
+        assert!(should_preserve_plugin_config_on_generic_strip("Parallel"));
+        assert!(!should_preserve_plugin_config_on_generic_strip(
+            "legacy-plugin"
+        ));
+    }
+
+    #[test]
+    fn reads_only_new_gateway_error_log_content() {
+        let path = std::env::temp_dir().join(format!(
+            "clawpanel-gateway-log-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "old error\nnew error\n").unwrap();
+
+        assert_eq!(read_file_excerpt_since(&path, 10, 8192), "new error");
+        // 旧偏移超过轮转后文件长度时，应读取新文件而不是返回空字符串。
+        assert_eq!(
+            read_file_excerpt_since(&path, 9999, 8192),
+            "old error\nnew error"
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn read_gateway_owner() -> Option<GatewayOwnerRecord> {
     let content = std::fs::read_to_string(gateway_owner_path()).ok()?;
     serde_json::from_str(&content).ok()
@@ -198,11 +279,17 @@ fn ensure_owned_gateway_or_err(pid: Option<u32>) -> Result<(), String> {
 async fn current_gateway_runtime(label: &str) -> (bool, Option<u32>) {
     #[cfg(target_os = "windows")]
     {
-        platform::check_service_status(0, label)
+        let label = label.to_string();
+        tokio::task::spawn_blocking(move || platform::check_service_status(0, &label))
+            .await
+            .unwrap_or((false, None))
     }
     #[cfg(target_os = "macos")]
     {
-        platform::check_service_status(0, label)
+        let label = label.to_string();
+        tokio::task::spawn_blocking(move || platform::check_service_status(0, &label))
+            .await
+            .unwrap_or((false, None))
     }
     #[cfg(target_os = "linux")]
     {
@@ -210,7 +297,11 @@ async fn current_gateway_runtime(label: &str) -> (bool, Option<u32>) {
     }
 }
 
-async fn wait_for_gateway_running(label: &str, timeout: Duration) -> Result<(), String> {
+async fn wait_for_gateway_running(
+    label: &str,
+    timeout: Duration,
+    error_log_offset: u64,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let (running, pid) = current_gateway_runtime(label).await;
@@ -220,13 +311,14 @@ async fn wait_for_gateway_running(label: &str, timeout: Duration) -> Result<(), 
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    Err(format!(
+    let reason = format!(
         "Gateway 启动超时，请查看 {}",
         crate::commands::openclaw_dir()
             .join("logs")
             .join("gateway.err.log")
             .display()
-    ))
+    );
+    Err(append_gateway_error_excerpt(reason, error_log_offset))
 }
 
 async fn wait_for_gateway_stopped(label: &str, timeout: Duration) -> Result<(), String> {
@@ -248,20 +340,54 @@ fn gateway_err_log_path() -> std::path::PathBuf {
         .join("gateway.err.log")
 }
 
-fn read_gateway_error_log_excerpt(max_bytes: usize) -> String {
-    let bytes = match std::fs::read(gateway_err_log_path()) {
-        Ok(content) => content,
+fn gateway_error_log_len() -> u64 {
+    std::fs::metadata(gateway_err_log_path())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+fn read_file_excerpt_since(path: &std::path::Path, offset: u64, max_bytes: usize) -> String {
+    use std::io::{Read as _, Seek as _};
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(_) => return String::new(),
     };
-    if bytes.is_empty() {
+    let len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(_) => return String::new(),
+    };
+    if len == 0 {
         return String::new();
     }
-    let tail = if bytes.len() > max_bytes {
-        &bytes[bytes.len() - max_bytes..]
+    // 日志被轮转/截断时从新文件开始读，不能沿用旧文件偏移。
+    let safe_offset = if offset <= len { offset } else { 0 };
+    let start = safe_offset.max(len.saturating_sub(max_bytes.max(1) as u64));
+    if start >= len || file.seek(std::io::SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity((len - start).min(max_bytes as u64) as usize);
+    if file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    crate::utils::decode_text(&bytes).trim().to_string()
+}
+
+fn read_gateway_error_log_excerpt_since(offset: u64, max_bytes: usize) -> String {
+    read_file_excerpt_since(&gateway_err_log_path(), offset, max_bytes)
+}
+
+fn read_gateway_error_log_excerpt(max_bytes: usize) -> String {
+    read_gateway_error_log_excerpt_since(0, max_bytes)
+}
+
+fn append_gateway_error_excerpt(reason: String, offset: u64) -> String {
+    let excerpt = read_gateway_error_log_excerpt_since(offset, 8192);
+    if excerpt.is_empty() {
+        reason
     } else {
-        &bytes[..]
-    };
-    String::from_utf8_lossy(tail).to_string()
+        format!("{reason}\n\n最近一次启动错误：\n{excerpt}")
+    }
 }
 
 fn looks_like_gateway_config_mismatch(reason: &str) -> bool {
@@ -279,6 +405,14 @@ fn looks_like_gateway_config_mismatch(reason: &str) -> bool {
 
 /// 直接修复 openclaw.json 中 plugins.entries.*.config 的多余属性
 /// 当 `openclaw doctor --fix` 无法修复时作为二级回退
+const GENERIC_CONFIG_STRIP_PROTECTED_PLUGINS: &[&str] = &["parallel"];
+
+fn should_preserve_plugin_config_on_generic_strip(name: &str) -> bool {
+    GENERIC_CONFIG_STRIP_PROTECTED_PLUGINS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(name))
+}
+
 fn try_direct_config_strip() -> Result<bool, String> {
     let config_path = crate::commands::openclaw_dir().join("openclaw.json");
     let raw =
@@ -325,6 +459,12 @@ fn try_direct_config_strip() -> Result<bool, String> {
         {
             let entry_names: Vec<String> = entries.keys().cloned().collect();
             for name in &entry_names {
+                if should_preserve_plugin_config_on_generic_strip(name) {
+                    guardian_log(&format!(
+                        "直接修复(通用回退): 保留 plugins.entries.{name}.config"
+                    ));
+                    continue;
+                }
                 if let Some(entry) = entries.get_mut(name) {
                     if let Some(obj) = entry.as_object_mut() {
                         if obj.contains_key("config") {
@@ -357,8 +497,27 @@ fn try_direct_config_strip() -> Result<bool, String> {
 
 static GUARDIAN_STATE: OnceLock<Arc<Mutex<GuardianRuntimeState>>> = OnceLock::new();
 static GUARDIAN_STARTED: AtomicBool = AtomicBool::new(false);
+static GATEWAY_LIFECYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static GATEWAY_CONFIG_AUTO_FIX_STATE: OnceLock<Arc<Mutex<GatewayConfigAutoFixState>>> =
     OnceLock::new();
+
+const GATEWAY_LIFECYCLE_BUSY_ERROR: &str =
+    "Gateway 正在执行启动、停止或重启操作，请等待当前操作完成";
+
+fn gateway_lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
+    GATEWAY_LIFECYCLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn try_gateway_lifecycle_lock(
+    action: &str,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
+    gateway_lifecycle_lock().try_lock().map_err(|_| {
+        guardian_log(&format!(
+            "合并重复的 Gateway {action} 请求：已有生命周期操作正在执行"
+        ));
+        GATEWAY_LIFECYCLE_BUSY_ERROR.to_string()
+    })
+}
 
 fn gateway_config_auto_fix_state() -> &'static Arc<Mutex<GatewayConfigAutoFixState>> {
     GATEWAY_CONFIG_AUTO_FIX_STATE
@@ -527,6 +686,16 @@ pub(crate) fn guardian_mark_manual_start() {
     guardian_log("用户主动启动/恢复 Gateway，后端守护已重置自动重启状态");
 }
 
+fn guardian_mark_manual_start_failure() {
+    let mut state = guardian_state().lock().unwrap();
+    state.last_seen_running = Some(false);
+    state.running_since = None;
+    state.manual_hold = true;
+    state.auto_restart_count = 0;
+    state.last_restart_time = None;
+    guardian_log("用户触发的 Gateway 启动失败，后端守护保持停机，等待用户查看错误后重试");
+}
+
 pub(crate) fn guardian_pause(reason: &str) {
     let mut state = guardian_state().lock().unwrap();
     state.pause_reason = Some(reason.to_string());
@@ -633,6 +802,14 @@ async fn guardian_tick(app: &tauri::AppHandle) {
             return;
         }
 
+        if std::env::consts::OS == "windows" {
+            state.manual_hold = true;
+            state.auto_restart_count = 0;
+            state.last_restart_time = None;
+            guardian_log("检测到 Windows Gateway 终端窗口已关闭，按用户停机处理，不自动重启");
+            return;
+        }
+
         if let Some(last) = state.last_restart_time {
             if now.duration_since(last) < GUARDIAN_RESTART_COOLDOWN {
                 return;
@@ -676,6 +853,14 @@ async fn guardian_tick(app: &tauri::AppHandle) {
 }
 
 async fn start_service_impl_internal(
+    label: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    let _operation = try_gateway_lifecycle_lock("启动")?;
+    start_service_impl_internal_locked(label, app).await
+}
+
+async fn start_service_impl_internal_locked(
     label: &str,
     app: Option<&tauri::AppHandle>,
 ) -> Result<(), String> {
@@ -765,18 +950,28 @@ async fn start_service_impl_internal(
 }
 
 async fn start_service_impl_internal_once(label: &str) -> Result<(), String> {
+    let error_log_offset = gateway_error_log_len();
     #[cfg(target_os = "macos")]
     {
-        platform::start_service_impl(label)?;
+        if let Err(err) = platform::start_service_impl(label) {
+            return Err(append_gateway_error_excerpt(err, error_log_offset));
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        platform::start_service_impl(label).await?;
+        if let Err(err) = platform::start_service_impl(label).await {
+            return Err(append_gateway_error_excerpt(err, error_log_offset));
+        }
     }
-    wait_for_gateway_running(label, Duration::from_secs(15)).await
+    wait_for_gateway_running(label, Duration::from_secs(15), error_log_offset).await
 }
 
 async fn stop_service_impl_internal(label: &str) -> Result<(), String> {
+    let _operation = try_gateway_lifecycle_lock("停止")?;
+    stop_service_impl_internal_locked(label).await
+}
+
+async fn stop_service_impl_internal_locked(label: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         platform::stop_service_impl(label)?;
@@ -792,8 +987,9 @@ async fn restart_service_impl_internal(
     label: &str,
     app: Option<&tauri::AppHandle>,
 ) -> Result<(), String> {
-    stop_service_impl_internal(label).await?;
-    start_service_impl_internal(label, app).await
+    let _operation = try_gateway_lifecycle_lock("重启")?;
+    stop_service_impl_internal_locked(label).await?;
+    start_service_impl_internal_locked(label, app).await
 }
 
 pub fn start_backend_guardian(app: tauri::AppHandle) {
@@ -801,14 +997,14 @@ pub fn start_backend_guardian(app: tauri::AppHandle) {
         return;
     }
 
-    // Windows 重启后清理残留的僵尸 Gateway 进程（防止多进程堆积）
-    #[cfg(target_os = "windows")]
-    {
-        platform::cleanup_zombie_gateway_processes();
-    }
-
     guardian_log("后端守护循环已启动");
     tauri::async_runtime::spawn(async move {
+        // Windows 的僵尸进程清理会执行 netstat、进程查询和最多数秒的健康探测。
+        // 放到后台阻塞线程，避免 ClawPanel 窗口初始化被同步扫描卡住。
+        #[cfg(target_os = "windows")]
+        {
+            let _ = tokio::task::spawn_blocking(platform::cleanup_zombie_gateway_processes).await;
+        }
         loop {
             guardian_tick(&app).await;
             tokio::time::sleep(GUARDIAN_INTERVAL).await;
@@ -898,18 +1094,20 @@ mod platform {
             Ok(a) => a,
             Err(_) => return (false, None),
         };
-        // 两次尝试：第一次 1 秒，失败后短暂等待再用 2 秒重试，避免瞬态超时误判
-        let connected =
-            std::net::TcpStream::connect_timeout(&socket_addr, std::time::Duration::from_secs(1))
+        // 本机端口拒绝通常会立即返回；限制最坏等待约 1 秒，避免拖慢整个面板。
+        let connected = std::net::TcpStream::connect_timeout(
+            &socket_addr,
+            std::time::Duration::from_millis(350),
+        )
+        .is_ok()
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(75));
+                std::net::TcpStream::connect_timeout(
+                    &socket_addr,
+                    std::time::Duration::from_millis(650),
+                )
                 .is_ok()
-                || {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    std::net::TcpStream::connect_timeout(
-                        &socket_addr,
-                        std::time::Duration::from_secs(2),
-                    )
-                    .is_ok()
-                };
+            };
         if connected {
             let pid = get_pid_by_lsof(port);
             (true, pid)
@@ -925,11 +1123,13 @@ mod platform {
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
-        text.lines().next()?.trim().parse::<u32>().ok()
+        super::parse_lsof_pid_output(&text)
     }
 
     /// launchctl 失败时的回退：直接通过 CLI spawn Gateway 进程
     fn start_gateway_direct() -> Result<(), String> {
+        crate::commands::config::ensure_node_runtime_compatible()?;
+
         // 启动前再次检查端口（防止 launchctl→direct 回退链路中重复拉起）
         let port = crate::commands::gateway_listen_port();
         if let Ok(addr) = format!("127.0.0.1:{port}").parse::<std::net::SocketAddr>() {
@@ -994,6 +1194,8 @@ mod platform {
     }
 
     pub fn start_service_impl(label: &str) -> Result<(), String> {
+        crate::commands::config::ensure_node_runtime_compatible()?;
+
         // 启动前检查端口是否已被占用，防止重复拉起导致端口冲突和内存浪费
         let port = crate::commands::gateway_listen_port();
         let pre_check_addr: std::net::SocketAddr = format!("127.0.0.1:{port}")
@@ -1082,6 +1284,8 @@ mod platform {
 
     #[allow(dead_code)]
     pub fn restart_service_impl(label: &str) -> Result<(), String> {
+        crate::commands::config::ensure_node_runtime_compatible()?;
+
         let uid = current_uid()?;
         let path = plist_path(label);
         let domain_target = format!("gui/{}", uid);
@@ -1146,7 +1350,6 @@ mod platform {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command as StdCommand;
-    use std::process::Stdio;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -1162,6 +1365,7 @@ mod platform {
     static ACTIVE_GATEWAY_CHILD: Mutex<Option<u32>> = Mutex::new(None);
 
     /// 检查 Gateway 端口是否有响应（阻塞式 HTTP /health，3s 超时）
+    /// 单次探测；若需要对瞬态抖动更宽容，使用 `is_gateway_port_responsive_with_retry`
     fn is_gateway_port_responsive(port: u16) -> bool {
         use std::io::{Read, Write as IoWrite};
         use std::net::TcpStream;
@@ -1187,9 +1391,28 @@ mod platform {
         }
     }
 
+    /// 带重试的 /health 健康检查：issue #244 的关键修复
+    ///
+    /// 原 cleanup 只做 1 次 /health 判断，若 Gateway 刚启动仍在做初始化（加载插件、
+    /// 连接数据库、等 network warm-up），一次请求就可能超时，被误判为僵尸并 kill —
+    /// 接着 start_service_impl 又会 Hidden-start 一个新实例，循环往复。
+    ///
+    /// 改为 retries 次重试、每次间隔 interval 后才定性，给健康 Gateway 更宽容的启动窗口。
+    fn is_gateway_port_responsive_with_retry(port: u16, retries: u32, interval: Duration) -> bool {
+        for attempt in 0..retries {
+            if attempt > 0 {
+                std::thread::sleep(interval);
+            }
+            if is_gateway_port_responsive(port) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 从 netstat 输出中提取监听指定端口的所有 PID
     fn find_listening_pids(port: u16) -> Vec<u32> {
-        let output = match StdCommand::new("netstat")
+        let output = match crate::utils::background_command("netstat")
             .args(["-ano", "-p", "TCP"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -1217,7 +1440,10 @@ mod platform {
     }
 
     /// 清理残留的僵尸 Gateway 进程（启动时调用，防止 Windows 重启后多进程堆积）
-    /// 增强：检测端口占用但 /health 无响应的僵尸进程，强制杀掉
+    ///
+    /// issue #244 修复：原实现只做 1 次 /health 检测，Gateway 刚 ready 仍在跑
+    /// startup hooks / channel connect 时，单次探测可能超时 → 被误杀 → 触发 Hidden-start
+    /// 又起一个新的，循环往复。改为 3 次重试（间隔 800ms）才算"真僵尸"。
     pub(crate) fn cleanup_zombie_gateway_processes() {
         let port = crate::commands::gateway_listen_port();
         let pids = find_listening_pids(port);
@@ -1225,8 +1451,9 @@ mod platform {
             return;
         }
 
-        // 先检查 /health 是否有响应 —— 如果端口有进程但无响应，说明是僵尸
-        let responsive = is_gateway_port_responsive(port);
+        // 带重试的 /health 检测 —— 最多等 3 * 800ms = 2.4s 才判定僵尸
+        let responsive =
+            is_gateway_port_responsive_with_retry(port, 3, std::time::Duration::from_millis(800));
 
         for pid in &pids {
             let pid = *pid;
@@ -1239,19 +1466,20 @@ mod platform {
 
                 if is_gateway {
                     if !responsive {
-                        // /health 无响应 → 僵尸进程，无条件杀掉（包括"已知好进程"）
+                        // 3 次 /health 全部失败 → 僵尸进程，强制终止
                         super::guardian_log(&format!(
-                            "检测到僵尸 Gateway 进程 (PID {pid})：端口 {port} 占用但 /health 无响应，强制终止"
+                            "检测到僵尸 Gateway 进程 (PID {pid})：端口 {port} 占用但 /health 连续 3 次无响应，强制终止"
                         ));
                         kill_process_tree(pid);
                     } else if Some(pid) != our_pid {
                         // /health 有响应但不是当前实例启动的 → 采纳为已知进程，不杀
                         super::guardian_log(&format!(
-                            "检测到外部启动的 Gateway 进程 (PID {pid})：/health 正常响应，已采纳"
+                            "检测到健康的 Gateway 进程 (PID {pid})：/health 正常响应，已采纳"
                         ));
                         let mut known = LAST_KNOWN_GATEWAY_PID.lock().unwrap();
                         *known = Some(pid);
                     }
+                    // is_gateway + responsive + 本就是我们的 PID → 无需任何操作
                 }
             }
             // 读不到命令行时，不做假设，避免误杀其他进程
@@ -1261,7 +1489,7 @@ mod platform {
     fn read_process_command_line(pid: u32) -> Option<String> {
         // 优先用 PowerShell Get-CimInstance（wmic 在 Win11 已弃用）
         // fallback 到 wmic 以兼容旧版 Windows
-        let ps_output = StdCommand::new("powershell")
+        let ps_output = crate::utils::background_command("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -1279,7 +1507,7 @@ mod platform {
             }
         }
         // fallback: wmic（兼容 Win10 及更早版本）
-        let output = match StdCommand::new("wmic")
+        let output = match crate::utils::background_command("wmic")
             .args([
                 "process",
                 "where",
@@ -1305,7 +1533,7 @@ mod platform {
 
     fn kill_process_tree(pid: u32) {
         // 先尝试 /ti（包含子进程）
-        let _ = StdCommand::new("taskkill")
+        let _ = crate::utils::background_command("taskkill")
             .args(["/f", "/t", "/pid", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
@@ -1313,7 +1541,7 @@ mod platform {
 
     /// 获取 Gateway 端口对应的真实 PID（仅返回 OpenClaw Gateway 的 PID）
     fn get_gateway_pid_by_port(port: u16) -> Option<u32> {
-        let output = match StdCommand::new("netstat")
+        let output = match crate::utils::background_command("netstat")
             .args(["-ano", "-p", "TCP"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -1352,7 +1580,7 @@ mod platform {
 
     /// 验证指定 PID 是否还活着
     fn is_process_alive(pid: u32) -> bool {
-        let output = StdCommand::new("tasklist")
+        let output = crate::utils::background_command("tasklist")
             .args(["/fi", &format!("PID eq {pid}"), "/nh"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
@@ -1417,10 +1645,17 @@ mod platform {
         // standalone 安装目录（集中管理，避免多处硬编码）
         for sa_dir in crate::commands::config::all_standalone_dirs() {
             candidates.push(sa_dir.join("openclaw.cmd"));
+            candidates.push(sa_dir.join("openclaw.exe"));
+            candidates.push(sa_dir.join("openclaw.bat"));
+            candidates.push(sa_dir.join("openclaw.js"));
         }
 
         if let Ok(appdata) = env::var("APPDATA") {
-            candidates.push(Path::new(&appdata).join("npm").join("openclaw.cmd"));
+            let npm_dir = Path::new(&appdata).join("npm");
+            candidates.push(npm_dir.join("openclaw.cmd"));
+            candidates.push(npm_dir.join("openclaw.exe"));
+            candidates.push(npm_dir.join("openclaw.bat"));
+            candidates.push(npm_dir.join("openclaw.js"));
         }
         if let Ok(localappdata) = env::var("LOCALAPPDATA") {
             candidates.push(
@@ -1442,7 +1677,9 @@ mod platform {
             }
             let base = Path::new(dir);
             candidates.push(base.join("openclaw.cmd"));
-            candidates.push(base.join("openclaw"));
+            candidates.push(base.join("openclaw.exe"));
+            candidates.push(base.join("openclaw.bat"));
+            candidates.push(base.join("openclaw.js"));
             candidates.push(
                 base.join("node_modules")
                     .join("@qingchencloud")
@@ -1464,14 +1701,14 @@ mod platform {
 
         // 方式1: 检查常见文件路径（零进程，最快）
         for path in candidate_cli_paths() {
-            if path.exists() {
+            if crate::utils::canonicalize_windows_openclaw_cli_path(&path).is_some() {
                 return true;
             }
         }
 
         // 方式2: 通过 where 查找（兼容 nvm、自定义 prefix 等）
         // 过滤掉第三方 openclaw（如 CherryStudio 的 .cherrystudio/bin/openclaw.exe）
-        let mut where_cmd = std::process::Command::new("where");
+        let mut where_cmd = crate::utils::background_command("where");
         where_cmd.arg("openclaw");
         where_cmd.env("PATH", crate::commands::enhanced_path());
         where_cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1479,12 +1716,12 @@ mod platform {
             if o.status.success() {
                 let stdout = String::from_utf8_lossy(&o.stdout);
                 for line in stdout.lines() {
-                    let p = line.trim().to_lowercase();
-                    // 跳过已知第三方 openclaw 路径
-                    if p.contains(".cherrystudio") || p.contains("cherry-studio") {
+                    let p = line.trim();
+                    if p.is_empty() {
                         continue;
                     }
-                    if !p.is_empty() {
+                    if crate::utils::canonicalize_windows_openclaw_cli_path(Path::new(p)).is_some()
+                    {
                         return true;
                     }
                 }
@@ -1507,12 +1744,14 @@ mod platform {
             Ok(a) => a,
             Err(_) => return (false, None),
         };
-        // 两次尝试：第一次 1 秒，失败后短暂等待再用 2 秒重试，避免瞬态超时误判
+        // 本机端口拒绝通常会立即返回；限制最坏等待约 1 秒，避免拖慢整个面板。
         let connected =
-            std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_secs(1)).is_ok() || {
-                std::thread::sleep(Duration::from_millis(300));
-                std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_secs(2)).is_ok()
-            };
+            std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_millis(350)).is_ok()
+                || {
+                    std::thread::sleep(Duration::from_millis(75));
+                    std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_millis(650))
+                        .is_ok()
+                };
         if !connected {
             // 端口不通，先清空已知的僵死 PID
             let mut known = LAST_KNOWN_GATEWAY_PID.lock().unwrap();
@@ -1532,7 +1771,7 @@ mod platform {
     }
 
     fn cleanup_legacy_gateway_window() {
-        let _ = std::process::Command::new("taskkill")
+        let _ = crate::utils::background_command("taskkill")
             .args([
                 "/f",
                 "/t",
@@ -1543,7 +1782,7 @@ mod platform {
             .output();
     }
 
-    fn create_gateway_log_files() -> Result<(std::fs::File, std::fs::File), String> {
+    fn create_gateway_log_files() -> Result<(), String> {
         let log_dir = crate::commands::openclaw_dir().join("logs");
         fs::create_dir_all(&log_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
 
@@ -1565,12 +1804,215 @@ mod platform {
             chrono::Local::now().to_rfc3339()
         );
 
-        Ok((stdout_log, stderr_log))
+        drop(stderr_log);
+        Ok(())
     }
 
     const GATEWAY_WINDOW_TITLE: &str = "OpenClaw Gateway";
 
-    /// 在后台隐藏启动 Gateway，避免守护重试时不断弹出终端窗口
+    fn quote_batch_path(value: &str) -> String {
+        format!("\"{}\"", value.replace('"', ""))
+    }
+
+    fn gateway_terminal_command(cli: &str) -> String {
+        // 动态CLI路径从Unicode命令行参数取值，不把中文路径写入OEM编码的批处理。
+        if cli.eq_ignore_ascii_case("openclaw") {
+            return "call openclaw gateway".into();
+        }
+        if cli.to_ascii_lowercase().ends_with(".js") {
+            return "node \"%~1\" gateway".into();
+        }
+        if cli.to_ascii_lowercase().ends_with(".cmd") || cli.to_ascii_lowercase().ends_with(".bat")
+        {
+            return "call \"%~1\" gateway".into();
+        }
+        "\"%~1\" gateway".into()
+    }
+
+    fn write_gateway_terminal_runner(openclaw_dir: &Path, cli: &str) -> Result<PathBuf, String> {
+        fs::create_dir_all(openclaw_dir).map_err(|e| format!("创建 OpenClaw 目录失败: {e}"))?;
+        let runner_path = openclaw_dir.join("clawpanel-gateway.cmd");
+        // %~dp0/%~1由cmd按Unicode展开；脚本本身只含ASCII，空间/中文路径不依赖系统代码页。
+        // stdout/stderr 已由父进程用日志文件句柄接管；脚本内不能再 1>>/2>> 同一文件，否则 Windows 共享冲突。
+        let content = format!(
+            "@echo off\r\necho Starting OpenClaw Gateway. Logs are available in ClawPanel.\r\n{}\r\nset \"CLAWPANEL_EXIT_CODE=%errorlevel%\"\r\nif not \"%CLAWPANEL_EXIT_CODE%\"==\"0\" (\r\n  echo [ClawPanel] Gateway exited with code %CLAWPANEL_EXIT_CODE% 1>&2\r\n  echo Gateway failed with exit code %CLAWPANEL_EXIT_CODE%. Open ClawPanel diagnostics for details.\r\n)\r\nexit /b %CLAWPANEL_EXIT_CODE%\r\n",
+            gateway_terminal_command(cli),
+        );
+        fs::write(&runner_path, content).map_err(|e| format!("写入 Gateway 启动脚本失败: {e}"))?;
+        Ok(runner_path)
+    }
+
+    fn gateway_runner_command(runner_path: &Path, cli: &str) -> StdCommand {
+        let mut cmd = crate::utils::background_command("cmd");
+        // /S只剥除最外层引号，保留runner/CLI的各自引号与Unicode路径。
+        cmd.args(["/D", "/S", "/C"]).raw_arg(format!(
+            "\"{} {}\"",
+            quote_batch_path(&runner_path.to_string_lossy()),
+            quote_batch_path(cli),
+        ));
+        cmd
+    }
+
+    fn gateway_start_log_tail(openclaw_dir: &Path) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+        // 长期日志只读末64KiB；坏UTF8用替换字符投影，不清理或重写原文件。
+        let read_tail = || -> std::io::Result<Vec<u8>> {
+            let mut file = fs::File::open(openclaw_dir.join("logs").join("gateway.err.log"))?;
+            let start = file.metadata()?.len().saturating_sub(65536);
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::with_capacity(65536);
+            file.take(65536).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = match read_tail() {
+            Ok(bytes) => bytes,
+            Err(error) => return format!("读取 gateway.err.log 尾部失败: {error}"),
+        };
+        let text = crate::utils::decode_text(&bytes);
+        let lines = text
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        lines
+            .chars()
+            .rev()
+            .take(4096)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    }
+
+    /// 通过 OpenClaw 官方 CLI 读取 JSON 输出；失败时由调用方回退旧启动方式。
+    async fn official_gateway_json(
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let mut cmd = crate::utils::openclaw_command_async();
+        cmd.args(args).stdin(std::process::Stdio::null());
+        let output = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| "官方 CLI 超时".to_string())?
+            .map_err(|error| format!("官方 CLI 调用失败: {error}"))?;
+        let stdout = crate::utils::decode_text(&output.stdout);
+        if !output.status.success() {
+            let stderr = crate::utils::decode_text(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            return Err(format!("官方 CLI 返回失败: {detail}"));
+        }
+        let start = stdout.find('{').ok_or("官方 CLI 未返回 JSON")?;
+        serde_json::from_str(&stdout[start..])
+            .map_err(|error| format!("官方 CLI JSON 解析失败: {error}"))
+    }
+
+    /// 读取官方服务登记的命令行端口，用于判断是否需要重新安装服务。
+    fn official_service_port(status: &serde_json::Value) -> Option<u16> {
+        let args = status
+            .pointer("/service/command/programArguments")?
+            .as_array()?;
+        let mut index = 0;
+        while index + 1 < args.len() {
+            if args[index].as_str() == Some("--port") {
+                return args[index + 1]
+                    .as_str()
+                    .and_then(|value| value.parse().ok());
+            }
+            index += 1;
+        }
+        status
+            .pointer("/service/command/environment/OPENCLAW_GATEWAY_PORT")
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse().ok())
+    }
+
+    /// 官方 Gateway 日志路径由 CLI 状态返回；截取末尾作为启动失败诊断。
+    fn official_gateway_log_excerpt(status: &serde_json::Value) -> String {
+        let Some(path) = status.get("logFile").and_then(|value| value.as_str()) else {
+            return String::new();
+        };
+        let excerpt = super::read_file_excerpt_since(std::path::Path::new(path), 0, 8192);
+        if excerpt.is_empty() {
+            String::new()
+        } else {
+            format!("最近一次官方 Gateway 日志:\n{excerpt}")
+        }
+    }
+
+    /// 确保官方服务已安装且端口匹配；仅在缺失或端口变化时调用 install。
+    async fn ensure_official_gateway_service(port: u16) -> Result<(), String> {
+        let status = official_gateway_json(
+            &["gateway", "status", "--json", "--no-probe"],
+            Duration::from_secs(15),
+        )
+        .await?;
+        let loaded = status
+            .pointer("/service/loaded")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if loaded && official_service_port(&status) == Some(port) {
+            return Ok(());
+        }
+        let port_text = port.to_string();
+        let mut args = vec!["gateway", "install", "--json", "--port", port_text.as_str()];
+        if loaded {
+            args.push("--force");
+        }
+        official_gateway_json(&args, Duration::from_secs(30)).await?;
+        Ok(())
+    }
+
+    /// 官方服务启动失败原因：Unavailable 可回退旧脚本，NotReady 说明服务已接管、不能再重复拉起。
+    enum OfficialStartFailure {
+        Unavailable(String),
+        NotReady(String),
+    }
+
+    /// 优先使用 OpenClaw 官方服务启动；失败时由上层决定是否回退旧脚本。
+    async fn start_service_official(
+        port: u16,
+        _before_pid: Option<u32>,
+    ) -> Result<Option<u32>, OfficialStartFailure> {
+        ensure_official_gateway_service(port)
+            .await
+            .map_err(OfficialStartFailure::Unavailable)?;
+        official_gateway_json(&["gateway", "start", "--json"], Duration::from_secs(30))
+            .await
+            .map_err(OfficialStartFailure::Unavailable)?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (running, pid) = check_service_status(0, "");
+            // 端口可达即视为启动成功；PID 仅作为停止时的增强信息，不能因查询失败误判。
+            if running {
+                return Ok(pid);
+            }
+        }
+        let status = official_gateway_json(
+            &["gateway", "status", "--json", "--no-probe"],
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap_or(serde_json::Value::Null);
+        let excerpt = official_gateway_log_excerpt(&status);
+        let reason = "官方 Gateway 服务启动超时";
+        let detail = if excerpt.is_empty() {
+            reason.to_string()
+        } else {
+            format!("{reason}\n\n{excerpt}")
+        };
+        Err(OfficialStartFailure::NotReady(detail))
+    }
+
+    /// 普通Gateway启停必须后台执行；保留日志runner，不创建可见控制台。
     pub async fn start_service_impl(_label: &str) -> Result<(), String> {
         if !is_cli_installed() {
             return Err(
@@ -1578,65 +2020,97 @@ mod platform {
                     .into(),
             );
         }
+        crate::commands::config::ensure_node_runtime_compatible()?;
 
-        // Windows 重启后清理残留的僵尸 Gateway 进程（防止多进程堆积）
-        cleanup_zombie_gateway_processes();
-
-        // 端口已通 → 检查是不是我们的进程
         let (running, pid) = check_service_status(0, "");
         if running {
-            // 有 PID 说明就是我们的进程在跑，可以直接返回
-            if pid.is_some() {
+            // 官方服务进程的 PID 可能查询不到；端口已通即视为运行中，避免误报占用。
+            super::write_gateway_owner(pid)?;
+            *ACTIVE_GATEWAY_CHILD.lock().unwrap() = pid;
+            return Ok(());
+        }
+
+        cleanup_zombie_gateway_processes();
+
+        let before_pid = *LAST_KNOWN_GATEWAY_PID.lock().unwrap();
+        let port = crate::commands::gateway_listen_port();
+
+        // 优先走 OpenClaw 官方服务方案（Windows 计划任务），由 CLI 负责安装、启动与日志。
+        let official_error = match start_service_official(port, before_pid).await {
+            Ok(current_pid) => {
+                if let Some(current_pid) = current_pid {
+                    super::write_gateway_owner(Some(current_pid))?;
+                    *ACTIVE_GATEWAY_CHILD.lock().unwrap() = Some(current_pid);
+                }
                 return Ok(());
             }
-            // 无 PID 但端口通 → 可能是其他进程占用，拒绝启动
-            return Err(format!(
-                "端口 {} 被未知进程占用，请先关闭占用该端口的程序",
-                crate::commands::gateway_listen_port()
-            ));
-        }
+            // 服务已被官方接管但尚未就绪时不能再回退旧脚本，否则会重复拉起。
+            Err(OfficialStartFailure::NotReady(detail)) => return Err(detail),
+            Err(OfficialStartFailure::Unavailable(error)) => error,
+        };
 
-        let (stdout_log, stderr_log) = create_gateway_log_files()?;
+        let cli = crate::utils::resolve_openclaw_cli_path().unwrap_or_else(|| "openclaw".into());
+        let openclaw_dir = crate::commands::openclaw_dir();
+        let config_path = openclaw_dir.join("openclaw.json");
+        create_gateway_log_files()?;
+        let runner_path = write_gateway_terminal_runner(&openclaw_dir, &cli)?;
+        let stdout_log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(openclaw_dir.join("logs").join("gateway.log"))
+            .map_err(|e| format!("打开 Gateway 日志失败: {e}"))?;
+        let stderr_log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(openclaw_dir.join("logs").join("gateway.err.log"))
+            .map_err(|e| format!("打开 Gateway 错误日志失败: {e}"))?;
+        let mut cmd = gateway_runner_command(&runner_path, &cli);
+        cmd.env("PATH", crate::commands::enhanced_path())
+            .env("OPENCLAW_HOME", &openclaw_dir)
+            .env("OPENCLAW_STATE_DIR", &openclaw_dir)
+            .env("OPENCLAW_CONFIG_PATH", &config_path)
+            .current_dir(&openclaw_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(stdout_log))
+            .stderr(std::process::Stdio::from(stderr_log));
+        crate::commands::apply_proxy_env(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| format!("启动 Gateway 失败: {e}"))?;
 
-        let mut cmd = crate::utils::openclaw_command();
-        cmd.arg("gateway")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(stdout_log)
-            .stderr(stderr_log);
-
-        // 记录 spawn 前的已知 PID
-        let before_pid = *LAST_KNOWN_GATEWAY_PID.lock().unwrap();
-
-        let child = cmd.spawn().map_err(|e| format!("启动 Gateway 失败: {e}"))?;
-        let spawned_pid = child.id();
-
-        // 记录活跃子进程 PID（用于 stop 时精确 kill）
-        {
-            let mut active = ACTIVE_GATEWAY_CHILD.lock().unwrap();
-            *active = Some(spawned_pid);
-        }
-
-        // 轮询等待：端口就绪 AND PID 变化（说明新进程已接管端口）
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // cmd只是runner；停止所有权仍由原端口、命令行和新Gateway PID判定。
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let (running2, pid2) = check_service_status(0, "");
 
             if let (true, Some(current_pid)) = (running2, pid2) {
-                // PID 变了（新进程接管了端口）或 PID 仍然是我们刚 spawn 的
                 let is_new = Some(current_pid) != before_pid;
-                let is_spawned = current_pid == spawned_pid;
-                if is_new || is_spawned {
-                    // 验证这个 PID 确实还活着
-                    if is_process_alive(current_pid) {
-                        return Ok(());
-                    }
+                if is_new && is_process_alive(current_pid) {
+                    // 记录真实 Gateway PID 供 stop 时精确 kill
+                    let mut active = ACTIVE_GATEWAY_CHILD.lock().unwrap();
+                    *active = Some(current_pid);
+                    return Ok(());
+                }
+            }
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("查询 Gateway runner 状态失败: {e}"))?
+            {
+                if !status.success() {
+                    return Err(format!(
+                        "Gateway 启动失败（runner 退出码 {:?}），请查看 gateway.err.log\n{}\n\n[官方服务启动失败]\n{}",
+                        status.code(),
+                        gateway_start_log_tail(&openclaw_dir),
+                        official_error
+                    ));
                 }
             }
         }
 
-        Err("Gateway 启动超时，请查看 gateway.err.log".into())
+        Err(format!(
+            "Gateway 启动超时，请查看 gateway.err.log\n{}\n\n[官方服务启动失败]\n{}",
+            gateway_start_log_tail(&openclaw_dir),
+            official_error
+        ))
     }
 
     /// 关闭 Gateway：精确 kill Gateway 进程，不误杀其他 node.exe
@@ -1658,11 +2132,9 @@ mod platform {
             return Ok(());
         }
 
-        // 先尝试 openclaw gateway stop
-        let _ = crate::utils::openclaw_command_async()
-            .args(["gateway", "stop"])
-            .output()
-            .await;
+        // 优先使用 OpenClaw 官方服务停止命令；服务未安装时 CLI 返回 not-loaded，不视为失败。
+        let _ =
+            official_gateway_json(&["gateway", "stop", "--json"], Duration::from_secs(20)).await;
 
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1806,6 +2278,126 @@ mod platform {
         vec!["ai.openclaw.gateway".to_string()]
     }
 
+    fn get_pid_by_port(port: u16) -> Option<u32> {
+        let filter = format!("sport = :{port}");
+        if let Ok(output) = std::process::Command::new("ss")
+            .args(["-ltnp", &filter])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(pid) = super::parse_ss_listen_pid_output(&text) {
+                return Some(pid);
+            }
+        }
+
+        if let Ok(output) = std::process::Command::new("lsof")
+            .args(["-i", &format!("TCP:{port}"), "-sTCP:LISTEN", "-t"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(pid) = super::parse_lsof_pid_output(&text) {
+                return Some(pid);
+            }
+        }
+
+        None
+    }
+
+    fn find_listening_pids(port: u16) -> Vec<u32> {
+        let mut pids = Vec::new();
+        let filter = format!("sport = :{port}");
+        if let Ok(output) = std::process::Command::new("ss")
+            .args(["-ltnp", &filter])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for segment in text.split("pid=").skip(1) {
+                let pid_text: String = segment.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(pid) = pid_text.parse::<u32>() {
+                    if pid > 0 && !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+
+        if pids.is_empty() {
+            if let Ok(output) = std::process::Command::new("lsof")
+                .args(["-i", &format!("TCP:{port}"), "-sTCP:LISTEN", "-t"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        if pid > 0 && !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+        pids
+    }
+
+    fn read_process_command_line(pid: u32) -> Option<String> {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let text = raw
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    fn is_gateway_command_line(cmdline: &str) -> bool {
+        let lower = cmdline.to_ascii_lowercase();
+        lower.contains("openclaw") && lower.contains("gateway")
+    }
+
+    fn is_gateway_port_responsive(port: u16) -> bool {
+        use std::io::{Read, Write};
+        let addr = format!("127.0.0.1:{port}");
+        let Ok(socket_addr) = addr.parse() else {
+            return false;
+        };
+        let Ok(mut stream) =
+            std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_secs(3))
+        else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let req = format!("GET /health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 256];
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                let resp = String::from_utf8_lossy(&buf[..n]);
+                resp.contains("200") || resp.contains("OK")
+            }
+            _ => false,
+        }
+    }
+
+    fn is_gateway_port_responsive_with_retry(port: u16, retries: u32, interval: Duration) -> bool {
+        for attempt in 0..retries {
+            if attempt > 0 {
+                std::thread::sleep(interval);
+            }
+            if is_gateway_port_responsive(port) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 跨平台统一检测：TCP 连端口
     #[allow(dead_code)]
     pub async fn check_service_status(_uid: u32, _label: &str) -> (bool, Option<u32>) {
@@ -1823,29 +2415,51 @@ mod platform {
         .await
         .unwrap_or(false);
         if result {
-            (true, None)
+            (true, get_pid_by_port(port))
         } else {
             (false, None)
         }
     }
 
-    /// 清理残留的 Gateway 进程（Linux 版：通过 fuser 查端口占用进程并 kill）
+    /// 清理残留的 Gateway 进程。
+    ///
+    /// 只处理命令行确认是 openclaw gateway 且 /health 连续无响应的进程，避免把同端口的
+    /// 其他服务或仍在启动中的健康 Gateway 误杀。
     fn cleanup_zombie_gateway_processes() {
         let port = crate::commands::gateway_listen_port();
-        // 尝试用 fuser 找到端口占用进程
-        if let Ok(output) = std::process::Command::new("fuser")
-            .args([&format!("{port}/tcp")])
-            .output()
-        {
-            let pids = String::from_utf8_lossy(&output.stdout);
-            for pid_str in pids.split_whitespace() {
-                if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-9", &pid.to_string()])
-                        .output();
-                    eprintln!("[cleanup_zombie] killed PID {pid} on port {port}");
-                }
+        let pids = find_listening_pids(port);
+        if pids.is_empty() {
+            return;
+        }
+
+        let responsive =
+            is_gateway_port_responsive_with_retry(port, 3, std::time::Duration::from_millis(800));
+        for pid in pids {
+            let Some(cmdline) = read_process_command_line(pid) else {
+                super::guardian_log(&format!(
+                    "跳过清理端口 {port} 上的 PID {pid}：无法读取命令行"
+                ));
+                continue;
+            };
+            if !is_gateway_command_line(&cmdline) {
+                super::guardian_log(&format!(
+                    "跳过清理端口 {port} 上的 PID {pid}：不是 openclaw gateway"
+                ));
+                continue;
             }
+            if responsive {
+                super::guardian_log(&format!(
+                    "检测到健康的 Gateway 进程 (PID {pid})：/health 正常响应，跳过清理"
+                ));
+                continue;
+            }
+
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .output();
+            super::guardian_log(&format!(
+                "检测到僵尸 Gateway 进程 (PID {pid})：端口 {port} 占用但 /health 连续无响应，已强制终止"
+            ));
         }
     }
 
@@ -1920,6 +2534,7 @@ mod platform {
                     .into(),
             );
         }
+        crate::commands::config::ensure_node_runtime_compatible()?;
 
         // 启动前检查端口是否已被占用，防止重复拉起导致端口冲突和内存浪费
         let port = crate::commands::gateway_listen_port();
@@ -2081,7 +2696,14 @@ pub async fn start_service(app: tauri::AppHandle, label: String) -> Result<(), S
         return Ok(());
     }
     guardian_mark_manual_start();
-    start_service_impl_internal(&label, Some(&app)).await
+    let result = start_service_impl_internal(&label, Some(&app)).await;
+    if result
+        .as_ref()
+        .is_err_and(|err| err != GATEWAY_LIFECYCLE_BUSY_ERROR)
+    {
+        guardian_mark_manual_start_failure();
+    }
+    result
 }
 
 #[tauri::command]
@@ -2104,6 +2726,12 @@ pub async fn restart_service(app: tauri::AppHandle, label: String) -> Result<(),
     guardian_mark_manual_start();
     let result = restart_service_impl_internal(&label, Some(&app)).await;
     guardian_resume("manual restart");
+    if result
+        .as_ref()
+        .is_err_and(|err| err != GATEWAY_LIFECYCLE_BUSY_ERROR)
+    {
+        guardian_mark_manual_start_failure();
+    }
     result
 }
 

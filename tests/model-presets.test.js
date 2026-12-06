@@ -1,13 +1,69 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import {
-  API_TYPES,
-  PROVIDER_PRESETS,
-  MODEL_PRESETS,
-} from '../src/lib/model-presets.js'
+import * as presets from '../src/lib/model-presets.js'
+
+const { API_TYPES, PROVIDER_PRESETS, MODEL_PRESETS } = presets
+
+test('OpenClaw 7.1 API 类型与上游契约一致', () => {
+  assert.deepEqual(API_TYPES.map(item => item.value), [
+    'openai-completions',
+    'openai-responses',
+    'openai-chatgpt-responses',
+    'anthropic-messages',
+    'google-generative-ai',
+    'google-vertex',
+    'github-copilot',
+    'bedrock-converse-stream',
+    'ollama',
+    'azure-openai-responses',
+  ])
+})
+
+test('旧 Codex Responses API 类型迁移到 7.1 正式名称', () => {
+  assert.equal(typeof presets.normalizeModelApiType, 'function')
+  assert.equal(presets.normalizeModelApiType('openai-codex-responses'), 'openai-chatgpt-responses')
+  assert.equal(presets.normalizeModelApiType('openai-responses'), 'openai-responses')
+  assert.equal(presets.normalizeModelApiType('future-adapter'), 'future-adapter')
+})
+
+test('编辑未知 OpenClaw API 类型时保留原值供用户选择', () => {
+  const options = presets.modelApiTypeOptions('future-adapter')
+  assert.equal(options[0].value, 'future-adapter')
+  assert.equal(options.filter(item => item.value === 'future-adapter').length, 1)
+  assert.ok(options.some(item => item.value === 'openai-completions'))
+})
 
 // ===== Provider Presets =====
+
+test('服务商预设不再包含晴辰云和词元推广', () => {
+  assert.equal(PROVIDER_PRESETS.some(item => ['qtcool', 'ciyapi'].includes(item.key)), false)
+  assert.equal('QTCOOL' in presets, false)
+  assert.equal('CIYAPI' in presets, false)
+})
+
+test('官方和本地普通服务商预设保持可选', () => {
+  for (const key of ['openai', 'anthropic', 'deepseek', 'google', 'ollama']) {
+    assert.ok(PROVIDER_PRESETS.some(item => item.key === key), `${key} 普通预设丢失`)
+  }
+})
+
+test('读取普通模型预设不会自动发请求，旧快捷请求接口已移除', () => {
+  const originalFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls += 1
+    throw new Error('不应发起请求')
+  }
+  try {
+    assert.ok(PROVIDER_PRESETS.length > 0)
+    assert.equal('fetchQtcoolModels' in presets, false)
+    assert.equal('fetchCiyapiModels' in presets, false)
+    assert.equal(calls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
 
 test('PROVIDER_PRESETS contains MiniMax entry', () => {
   const minimax = PROVIDER_PRESETS.find(p => p.key === 'minimax')
@@ -52,12 +108,15 @@ test('MODEL_PRESETS contains MiniMax models', () => {
   assert.ok(MODEL_PRESETS.minimax.length >= 2, 'should have at least 2 MiniMax models')
 })
 
-test('MiniMax model presets include M2.7 and M2.5 variants', () => {
+test('MiniMax model presets include M3 and M2.7 variants', () => {
   const ids = MODEL_PRESETS.minimax.map(m => m.id)
+  assert.ok(ids.includes('MiniMax-M3'), 'should include MiniMax-M3')
   assert.ok(ids.includes('MiniMax-M2.7'), 'should include MiniMax-M2.7')
   assert.ok(ids.includes('MiniMax-M2.7-highspeed'), 'should include MiniMax-M2.7-highspeed')
-  assert.ok(ids.includes('MiniMax-M2.5'), 'should include MiniMax-M2.5')
-  assert.ok(ids.includes('MiniMax-M2.5-highspeed'), 'should include MiniMax-M2.5-highspeed')
+})
+
+test('MiniMax M3 is listed as the new default (first entry)', () => {
+  assert.equal(MODEL_PRESETS.minimax[0].id, 'MiniMax-M3', 'MiniMax-M3 should be the first model')
 })
 
 test('MiniMax model presets have required fields', () => {
@@ -76,11 +135,10 @@ test('MiniMax M2.7 models have 1M context window', () => {
   assert.equal(m27hs.contextWindow, 1000000)
 })
 
-test('MiniMax M2.5 models have 204K context window', () => {
-  const m25 = MODEL_PRESETS.minimax.find(m => m.id === 'MiniMax-M2.5')
-  assert.equal(m25.contextWindow, 204000)
-  const m25hs = MODEL_PRESETS.minimax.find(m => m.id === 'MiniMax-M2.5-highspeed')
-  assert.equal(m25hs.contextWindow, 204000)
+test('MiniMax M3 has 524K context window', () => {
+  const m3 = MODEL_PRESETS.minimax.find(m => m.id === 'MiniMax-M3')
+  assert.ok(m3, 'should include MiniMax-M3')
+  assert.equal(m3.contextWindow, 524288)
 })
 
 test('all model preset groups have valid structure', () => {

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  內建 AI 助手的 OpenClaw & Hermes Agent 管理面板 — 多引擎 AI 框架管理
+  內建 AI 助手的多引擎 Agent 管理面板 — OpenClaw、Hermes、DSH、OpenCode 與 Pi
 </p>
 
 <p align="center">
@@ -25,34 +25,23 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 功能展示">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 模型設定示範">
 </p>
 
-ClawPanel 是支援多 AI Agent 框架的視覺化管理面板，目前支援 [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation) 和 [Hermes Agent](https://github.com/nousresearch/hermes-agent) 雙引擎。**內建智慧 AI 助手**，幫你一鍵安裝、自動診斷設定、排查問題、修復錯誤。8 大工具 + 4 種模式 + 互動式問答，從新手到老手都能輕鬆管理。
+ClawPanel 是支援多 AI Agent 框架的視覺化管理面板，目前支援 [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode) 和實驗版 [Pi](https://github.com/earendil-works/pi)。**內建智慧 AI 助手**，協助安裝、診斷設定與排除問題。
 
-> 🌐 **官網**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **下載**: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **官網**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **下載**: [官網下載中心](https://claw.qt.cool/download) | 備用: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest) | 國內鏡像: [AtomGit](https://atomgit.com/qingchencloud/clawpanel)
 
-### 🎁 晴辰雲 AI 介面
+### 🌐 官網帳號與官方模型
 
-> 內部技術測試平台，面向部分使用者開放體驗。簽到領額度，邀請得更多。
-
-<p align="center">
-  <a href="https://gpt.qt.cool"><img src="https://img.shields.io/badge/🔑 晴辰雲 AI-gpt.qt.cool-6366f1?style=for-the-badge" alt="晴辰雲 AI"></a>
-</p>
-
-- **簽到領測試額度** — 每日簽到 + 邀請好友，持續獲取測試額度
-- **相容 OpenAI 介面** — 無縫對接 OpenClaw，即開即用
-- **資源策略** — 限速 + 請求上限，高峰期可能排隊
-- **模型可用性** — 模型/介面以實際頁面為準，可能灰度或版本切換
-
-> ⚠️ **合規與責任邊界**：本平台僅提供技術測試，禁止用於違法違規、繞過安全機制等用途。妥善保管 API Key。具體規則以平台最新政策為準。
+[claw.qt.cool](https://claw.qt.cool) 是 ClawPanel 的官方網站。連接官網帳號後，可在內建助手與各引擎中直接選用**官方模型**，無需自備 API Key；帳戶積分、使用記錄與邀請獎勵統一在官網管理。自有 Key 與本機設定保持獨立，可隨時切換，也可跳過登入直接使用自有 Key。
 
 ### 🔥 開發板 / 嵌入式裝置支援
 
 - **Orange Pi / 樹莓派 / RK3588** — `npm run serve` 即可執行
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — 自動偵測架構
-- 無需 Rust / Tauri / GUI — **只要有 Node.js 18+ 就能跑**
+- 無需 Rust / Tauri / GUI；基礎 Web 後端需要 **Node.js 18+**，完整引擎驗證建議使用 Node.js 24.16.0+（24.x），OpenClaw 會按已安裝版本的 `engines.node` 自動檢測
 
 ## 社群
 
@@ -60,6 +49,8 @@ ClawPanel 是支援多 AI Agent 框架的視覺化管理面板，目前支援 [O
 
 <p align="center">
   <a href="https://discord.gg/U9AttmsNHh"><strong>Discord</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://t.me/clawpanel"><strong>Telegram 群</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qingchencloud/clawpanel/discussions"><strong>Discussions</strong></a>
   &nbsp;·&nbsp;
@@ -69,7 +60,7 @@ ClawPanel 是支援多 AI Agent 框架的視覺化管理面板，目前支援 [O
 ## 功能特性
 
 - **🤖 AI 助手（全新）** — 內建 AI 助手，4 種模式 + 8 大工具 + 互動式問答
-- **🧩 多引擎架構** — 同時支援 OpenClaw 和 Hermes Agent 雙引擎，自由切換，各自獨立管理
+- **🧩 多引擎架構** — 支援 OpenClaw、Hermes Agent、DeepSeek Harness、OpenCode 與實驗版 Pi，自由切換，各自獨立管理
 - **🤖 Hermes Agent 對話** — 內建 Hermes Agent 聊天介面，支援工具呼叫視覺化、檔案系統存取開關、SSE 串流輸出
 - **🖼️ 圖片辨識** — 貼上截圖或拖曳圖片，AI 自動辨識分析
 - **儀表板** — 系統概覽，即時服務狀態監控，快捷操作
@@ -84,13 +75,12 @@ ClawPanel 是支援多 AI Agent 框架的視覺化管理面板，目前支援 [O
 - **定時任務** — Cron 定時執行，多頻道投遞
 - **日誌檢視** — 多來源即時日誌與關鍵字搜尋
 - **記憶管理** — 記憶檔案檢視/編輯、ZIP 匯出、Agent 切換
-- **晴辰雲 AI 介面** — 內部測試平台，相容 OpenAI
 - **擴充工具** — cftunnel 隧道管理、ClawApp 狀態監控
 - **關於** — 版本資訊、社群入口、相關專案連結
 
 ## 下載安裝
 
-前往 [Releases](https://github.com/qingchencloud/clawpanel/releases/latest) 下載最新版本：
+前往 [官網下載中心](https://claw.qt.cool/download) 下載最新版本；GitHub Releases 保留為備用下載入口：
 
 | 平台 | 安裝檔 |
 |------|--------|
@@ -110,11 +100,11 @@ curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/script
 ```bash
 docker run -d --name clawpanel --restart unless-stopped \
   -p 1420:1420 -v clawpanel-data:/root/.openclaw \
-  node:22-slim \
+  node:24.16.0-slim \
   sh -c "apt-get update && apt-get install -y git && \
-    npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com && \
+    npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com && \
     git clone https://github.com/qingchencloud/clawpanel.git /app && \
-    cd /app && npm install && npm run build && npm run serve"
+    cd /app && npm ci && npm run build && npm run serve"
 ```
 
 ## 快速上手
@@ -159,6 +149,12 @@ npm run tauri build      # 正式版
 # 僅 Web（無需 Rust）
 npm run dev              # 熱更新開發
 npm run build && npm run serve  # 正式版
+```
+
+國內網路可使用 AtomGit 鏡像：
+
+```bash
+git clone https://atomgit.com/qingchencloud/clawpanel.git
 ```
 
 ## 相關專案

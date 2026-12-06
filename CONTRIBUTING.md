@@ -22,6 +22,7 @@
 - [部署模式](#部署模式)
 - [分支与提交规范](#分支与提交规范)
 - [PR 流程](#pr-流程)
+- [服务商接入规范](#服务商接入规范)
 - [代码规范](#代码规范)
 - [问题反馈](#问题反馈)
 
@@ -31,7 +32,7 @@
 
 | 依赖 | 最低版本 | 说明 |
 |------|----------|------|
-| Node.js | 18+ | 前端构建（推荐 22 LTS） |
+| Node.js | 18+ | 基础前端构建与 Web 后端；完整引擎开发/验收推荐 Node.js 24.16.0+（24.x），OpenClaw 运行时仍按安装包的 `engines.node` 检测 |
 | Rust | stable | Tauri 后端编译 |
 | Tauri CLI | v2 | `cargo install tauri-cli --version "^2"` |
 
@@ -42,8 +43,8 @@
 git clone https://github.com/qingchencloud/clawpanel.git
 cd clawpanel
 
-# 安装前端依赖
-npm install
+# 按锁文件安装前端依赖
+npm ci
 ```
 
 #### macOS / Linux
@@ -90,6 +91,12 @@ clawpanel/
 │   │   ├── security.js         #   安全设置
 │   │   ├── setup.js            #   初始设置向导
 │   │   └── about.js            #   关于页面
+│   ├── engines/                # 引擎入口、页面与运行时适配
+│   │   ├── openclaw/           # OpenClaw
+│   │   ├── hermes/             # Hermes Agent
+│   │   ├── deepseek-harness/   # DeepSeek Harness
+│   │   ├── opencode/           # OpenCode
+│   │   └── pi/                 # Pi 实验引擎
 │   ├── components/             # 通用组件
 │   │   ├── sidebar.js          #   侧边导航栏
 │   │   ├── toast.js            #   消息提示
@@ -135,8 +142,9 @@ clawpanel/
 │   ├── build.sh                #   macOS/Linux 编译与打包
 │   ├── linux-deploy.sh         #   Linux 服务器一键部署
 │   └── sync-version.js         #   版本号同步脚本
-├── docs/                       # 文档与截图
-│   ├── index.html              #   官网（claw.qt.cool）
+├── docs/                       # 文档、截图与更新清单
+│   ├── update/latest.json      #   旧版前端热更新兼容清单（新客户端不作为主更新入口）
+│   ├── engines-and-models.md   #   多引擎与模型渠道说明
 │   ├── linux-deploy.md         #   Linux 部署指南
 │   └── docker-deploy.md        #   Docker 部署指南
 ├── public/                     # 静态资源（图标、Logo）
@@ -197,14 +205,13 @@ tauri-api.js  →  isTauri?
 | `package.json` | `version` | **主版本源** — npm、前端构建、侧边栏显示 |
 | `src-tauri/tauri.conf.json` | `version` | Tauri 打包版本号 |
 | `src-tauri/Cargo.toml` | `version` | Rust crate 版本号 |
-| `docs/index.html` | `softwareVersion` | 官网 JSON-LD SEO |
 | `CHANGELOG.md` | `## [x.y.z]` | 变更日志（需手动编写内容） |
 
 ### 同步命令
 
 ```bash
 # 设置新版本并自动同步到所有文件
-npm run version:set 0.6.0
+npm run version:set X.Y.Z
 
 # 仅同步当前 package.json 版本到其他文件
 npm run version:sync
@@ -228,33 +235,35 @@ import { version as APP_VERSION } from '../../package.json'
 # 1. 确认工作区干净
 git status
 
-# 2. 设置新版本号（自动同步到 tauri.conf.json / Cargo.toml / docs/index.html）
-npm run version:set 0.6.0
+# 2. 设置新版本号（自动同步到 tauri.conf.json / Cargo.toml / Cargo.lock）
+npm run version:set X.Y.Z
 
 # 3. 编写 CHANGELOG.md 变更记录
 
-# 4. 提交
-git add -A
-git commit -m "chore: release v0.6.0"
+# 4. 只暂存本次发版文件并提交
+git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock CHANGELOG.md
+git commit -m "chore: release vX.Y.Z"
 git push origin main
 
-# 5. 打 tag 触发自动构建
-git tag v0.6.0
-git push origin v0.6.0
+# 5. 等待 main 的三平台 CI 成功，核对提交 SHA 后再打 tag
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
 ### 发版后自动执行
 
 推送 tag 后，GitHub Actions (`release.yml`) 会自动：
 1. **并行构建** macOS ARM64 / macOS Intel / Linux / Windows 四个平台
-2. **创建 GitHub Release** 并上传安装包（.dmg / .exe / .msi / .AppImage / .deb / .rpm）
-3. 所有平台构建完成后，**自动生成 Release Notes**（含下载表格 + 分类 Changelog）
+2. **创建 GitHub Release** 并上传安装包、完整 Web 服务端包和桌面前端热更新包
+3. 所有验证与平台构建完成后，**自动生成 Release Notes**（含下载表格 + 分类 Changelog）
+
+`release.yml` 的发布前门禁包含 Node 测试、Pi 固定版本 RPC 验收和 Rust 测试；发布前仍应先确认 `ci.yml` 对同一提交为绿色。标签必须指向当前提交，已存在的 Release 不覆盖。
 
 ### 回滚
 
 ```bash
-git tag -d v0.6.0
-git push origin :refs/tags/v0.6.0
+git tag -d vX.Y.Z
+git push origin :refs/tags/vX.Y.Z
 # 修复后重新打 tag
 ```
 
@@ -269,14 +278,17 @@ git push origin :refs/tags/v0.6.0
 - **检查项**：
   1. `npm ci` — 前端依赖安装
   2. `cargo fmt --check` — Rust 代码格式
-  3. `cargo check` — Rust 编译检查
-  4. `cargo clippy -- -D warnings` — Rust lint（警告即失败）
-  5. `npm run build` — 前端构建验证
+  3. `cargo check --locked` — Rust 编译检查
+  4. `cargo clippy --locked --all-targets -- -D warnings` — Rust lint（警告即失败）
+  5. `node --test tests/*.test.js` — Node 回归测试
+  6. `node scripts/test-pi-runtime.mjs` — Pi 固定版本实际 RPC 启动验收（仅本地模拟 Provider）
+  7. `cargo test --locked` — Rust 单元测试
+  8. `npm run build` — 前端构建验证
 
 ### `release.yml` — 发布构建
 
 - **触发**：推送 `v*` 标签 或 手动触发
-- **平台**：macOS ARM64 / macOS Intel / Linux x64 / Windows x64
+- **平台**：macOS ARM64 / macOS Intel / Linux x64 / Windows x64（另含 Windows 完整包）
 - **产物**：通过 `tauri-apps/tauri-action@v0` 构建并上传到 GitHub Release
 - **Release Notes**：独立 job，等所有平台构建完成后统一生成
 
@@ -452,7 +464,7 @@ ClawPanel 支持访问密码保护，**Web 模式和 Tauri 桌面端均可启用
 
 ### 1. 桌面应用（Tauri）
 
-面向 macOS / Windows / Linux 桌面用户，从 [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases) 下载安装包。
+面向 macOS / Windows / Linux 桌面用户，优先从 [官网下载中心](https://claw.qt.cool/download) 下载安装包；[GitHub Releases](https://github.com/qingchencloud/clawpanel/releases) 保留为备用入口。
 
 ### 2. Linux 服务器（Web 版）
 
@@ -514,6 +526,21 @@ curl -fsSL https://raw.githubusercontent.com/qingchencloud/clawpanel/main/script
 
 ---
 
+## 服务商接入规范
+
+ClawPanel 欢迎中性的模型服务商、聚合网关和 OpenAI-compatible provider 接入贡献，但这类 PR 必须保持技术范围清晰：
+
+1. **只做必要接入**：优先限制在 provider registry、配置字段、模型探测和必要测试，不要夹带无关 README 重排、品牌露出或营销内容。
+2. **不接受默认推广位**：README 首屏、Logo、推荐位、赞助位、UTM/tracking 链接、折扣或商业导流内容，必须先与维护者达成明确合作或赞助协议。
+3. **文案保持中性**：可说明 provider 的基础能力、API 类型、base URL、环境变量和使用方式，不使用“最佳”“官方推荐”“独家”等未经项目确认的宣传表述。
+4. **能力不能夸大**：只列 ClawPanel 当前实际支持的能力。若接入的是 Chat/LLM transport，不要把图片、视频、语音等未实现路径写成已支持功能。
+5. **避免破坏自动推断**：新增静态模型名时要检查是否与已有 provider 冲突；如果冲突会影响 provider 反查或默认模型切换，需要同步调整逻辑和测试。
+6. **测试要覆盖边界**：至少覆盖 provider 注册、API key/base URL 环境变量、managed env keys，以及模型名冲突或 provider 推断相关行为。
+
+不符合以上要求的 PR，维护者会要求拆分、改为中性技术接入，或直接关闭。
+
+---
+
 ## 致谢名单维护
 
 README 中的“致谢 / Acknowledgements”用于展示历史代码贡献者和社区反馈者。
@@ -557,3 +584,4 @@ git push origin main
 ## 问题反馈
 
 如果发现 Bug 或有功能建议，欢迎通过 [GitHub Issues](https://github.com/qingchencloud/clawpanel/issues) 提交。
+日常交流和使用讨论也可以加入 [Telegram 群](https://t.me/clawpanel)。

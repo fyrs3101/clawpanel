@@ -4,14 +4,29 @@ mod tray;
 mod utils;
 
 use commands::{
-    agent, assistant, config, device, diagnose, extensions, hermes, logs, memory, messaging,
-    pairing, service, skills, update,
+    agent, assistant, cli_conflict, config, deepseek_harness, device, diagnose, engine_official,
+    extensions, hermes, hermes_providers, logs, media, memory, messaging, model_channels,
+    official_provider, openclaw_gateway_official, opencode, pairing, pi, platform, portable,
+    service, site_api, skills, update,
 };
 
 pub fn run() {
+    // 便携模式检测必须最先执行：下一行 openclaw_dir() 已经依赖它，
+    // 且 portable context 需在 ENHANCED_PATH_CACHE 等缓存填充之前就绪
+    commands::portable::init();
+
     let hot_update_dir = commands::openclaw_dir()
         .join("clawpanel")
         .join("web-update");
+
+    // issue #261: 装新版 app 时，如果旧的热更新目录里装的是更旧版本的前端
+    // （或根本没 .version 标记），protocol handler 会优先读它，导致
+    // 用户装了 v0.14.0 看到的还是 v0.9.8 的界面。
+    // 启动时先比对版本，落后于当前 app 就直接清掉，让 protocol handler 回退到内嵌 bundle。
+    if let Err(err) = update::recover_frontend_update(&hot_update_dir) {
+        eprintln!("[clawpanel] {err}");
+    }
+    cleanup_stale_hot_update(&hot_update_dir);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -60,11 +75,20 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            service::start_backend_guardian(app.handle().clone());
+            // 显式隔离的 debug 联调不启动真实实例守护，也不发送外网心跳。
+            if !platform::isolated_debug_enabled() {
+                service::start_backend_guardian(app.handle().clone());
+                site_api::start_heartbeat_loop();
+            }
             tray::setup_tray(app.handle())?;
+            // 已有官方模型接入时，按持久化端口恢复本机代理；失败不影响启动。
+            tauri::async_runtime::spawn(async {
+                commands::platform::ensure_official_proxy().await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            platform::platform_call,
             // 配置
             config::read_openclaw_config,
             config::write_openclaw_config,
@@ -89,7 +113,9 @@ pub fn run() {
             config::reload_gateway,
             config::restart_gateway,
             config::test_model,
+            config::test_model_verbose,
             config::list_remote_models,
+            config::scan_model_client_configs,
             config::list_openclaw_versions,
             config::upgrade_openclaw,
             config::uninstall_openclaw,
@@ -100,18 +126,23 @@ pub fn run() {
             config::get_openclaw_dir,
             config::read_panel_config,
             config::write_panel_config,
+            portable::get_portable_status,
+            portable::migrate_to_portable,
+            portable::migrate_to_local,
             config::test_proxy,
             config::get_npm_registry,
             config::set_npm_registry,
             config::check_git,
             config::scan_git_paths,
             config::auto_install_git,
+            config::auto_install_node,
             config::configure_git_https,
             config::invalidate_path_cache,
             config::get_status_summary,
             config::doctor_fix,
             config::doctor_check,
             config::relaunch_app,
+            site_api::check_site_announcements,
             // 设备密钥 + Gateway 握手
             device::create_connect_frame,
             // 设备配对
@@ -129,6 +160,13 @@ pub fn run() {
             service::guardian_status,
             // 诊断
             diagnose::diagnose_gateway_connection,
+            diagnose::check_ciao_windowshide_bug,
+            // CLI 冲突检测与隔离（PATH 中残留的非 standalone openclaw）
+            cli_conflict::scan_openclaw_path_conflicts,
+            cli_conflict::quarantine_openclaw_path,
+            cli_conflict::quarantine_openclaw_paths_bulk,
+            cli_conflict::list_quarantined_openclaw,
+            cli_conflict::restore_quarantined_openclaw,
             // 日志
             logs::read_log_tail,
             logs::search_log,
@@ -176,6 +214,57 @@ pub fn run() {
             assistant::assistant_save_image,
             assistant::assistant_load_image,
             assistant::assistant_delete_image,
+            // 统一模型渠道
+            model_channels::read_model_channels,
+            model_channels::write_model_channels,
+            model_channels::reveal_model_channel_key,
+            // Pi：私有 Node 桥，共用 Web 运行时适配
+            pi::pi_call,
+            engine_official::official_engine_connect,
+            engine_official::official_engine_access,
+            official_provider::official_provider_status,
+            official_provider::official_provider_install,
+            official_provider::official_provider_remove,
+            openclaw_gateway_official::openclaw_gateway_official,
+            engine_official::official_engine_run,
+            engine_official::official_engine_status,
+            engine_official::official_engine_disconnect,
+            engine_official::official_engine_cancel,
+            // DeepSeek Harness 回环服务与模型同步
+            deepseek_harness::dsh_status,
+            deepseek_harness::dsh_embed_session,
+            deepseek_harness::dsh_install,
+            deepseek_harness::dsh_uninstall,
+            deepseek_harness::dsh_start,
+            deepseek_harness::dsh_connect_official,
+            deepseek_harness::dsh_disconnect_official,
+            deepseek_harness::dsh_stop,
+            deepseek_harness::dsh_sync_provider,
+            // OpenCode 回环服务与模型同步
+            opencode::opencode_status,
+            opencode::opencode_install,
+            opencode::opencode_check_update,
+            opencode::opencode_update,
+            opencode::opencode_uninstall,
+            opencode::opencode_start,
+            opencode::opencode_connect_official,
+            opencode::opencode_disconnect_official,
+            opencode::opencode_stop,
+            opencode::opencode_sync_provider,
+            // 云端媒体生成
+            media::read_media_config,
+            media::write_media_config,
+            media::test_media_provider,
+            media::fetch_media_models,
+            media::generate_image,
+            media::create_video_task,
+            media::poll_video_task,
+            media::cancel_media_job,
+            media::list_media_jobs,
+            media::delete_media_job,
+            media::reveal_media_asset,
+            media::reveal_media_output_dir,
+            media::load_media_asset,
             // 消息渠道管理
             messaging::read_platform_config,
             messaging::save_messaging_platform,
@@ -222,25 +311,158 @@ pub fn run() {
             hermes::configure_hermes,
             hermes::hermes_gateway_action,
             hermes::hermes_health_check,
+            hermes::hermes_probe_gateway,
+            hermes::hermes_capabilities,
             hermes::hermes_api_proxy,
             hermes::hermes_agent_run,
+            hermes::hermes_run_stop,
+            hermes::hermes_run_approval,
+            hermes::hermes_run_status,
+            hermes::hermes_session_export,
+            hermes::hermes_dashboard_api_proxy,
+            hermes::hermes_multi_gateway_list,
+            hermes::hermes_multi_gateway_add,
+            hermes::hermes_multi_gateway_remove,
+            hermes::hermes_multi_gateway_start,
+            hermes::hermes_multi_gateway_stop,
+            hermes::hermes_fs_list,
+            hermes::hermes_fs_read,
+            hermes::hermes_fs_write,
             hermes::hermes_read_config,
+            hermes::hermes_read_config_full,
+            hermes::hermes_channel_config_read,
+            hermes::hermes_channel_config_save,
+            hermes::hermes_session_runtime_config_read,
+            hermes::hermes_session_runtime_config_save,
+            hermes::hermes_compression_config_read,
+            hermes::hermes_compression_config_save,
+            hermes::hermes_prompt_caching_config_read,
+            hermes::hermes_prompt_caching_config_save,
+            hermes::hermes_openrouter_cache_config_read,
+            hermes::hermes_openrouter_cache_config_save,
+            hermes::hermes_provider_routing_config_read,
+            hermes::hermes_provider_routing_config_save,
+            hermes::hermes_auxiliary_config_read,
+            hermes::hermes_auxiliary_config_save,
+            hermes::hermes_tool_loop_guardrails_config_read,
+            hermes::hermes_tool_loop_guardrails_config_save,
+            hermes::hermes_memory_config_read,
+            hermes::hermes_memory_config_save,
+            hermes::hermes_skills_config_read,
+            hermes::hermes_skills_config_save,
+            hermes::hermes_curator_config_read,
+            hermes::hermes_curator_config_save,
+            hermes::hermes_quick_commands_config_read,
+            hermes::hermes_quick_commands_config_save,
+            hermes::hermes_model_config_read,
+            hermes::hermes_model_config_save,
+            hermes::hermes_model_aliases_config_read,
+            hermes::hermes_model_aliases_config_save,
+            hermes::hermes_hooks_config_read,
+            hermes::hermes_hooks_config_save,
+            hermes::hermes_provider_overrides_config_read,
+            hermes::hermes_provider_overrides_config_save,
+            hermes::hermes_mcp_servers_config_read,
+            hermes::hermes_mcp_servers_config_save,
+            hermes::hermes_agent_toolsets_config_read,
+            hermes::hermes_agent_toolsets_config_save,
+            hermes::hermes_platform_toolsets_config_read,
+            hermes::hermes_platform_toolsets_config_save,
+            hermes::hermes_agent_runtime_config_read,
+            hermes::hermes_agent_runtime_config_save,
+            hermes::hermes_unauthorized_dm_config_read,
+            hermes::hermes_unauthorized_dm_config_save,
+            hermes::hermes_security_config_read,
+            hermes::hermes_security_config_save,
+            hermes::hermes_display_config_read,
+            hermes::hermes_display_config_save,
+            hermes::hermes_kanban_config_read,
+            hermes::hermes_kanban_config_save,
+            hermes::hermes_human_delay_config_read,
+            hermes::hermes_human_delay_config_save,
+            hermes::hermes_streaming_config_read,
+            hermes::hermes_streaming_config_save,
+            hermes::hermes_execution_limits_config_read,
+            hermes::hermes_execution_limits_config_save,
+            hermes::hermes_io_safety_config_read,
+            hermes::hermes_io_safety_config_save,
+            hermes::hermes_checkpoints_config_read,
+            hermes::hermes_checkpoints_config_save,
+            hermes::hermes_cron_config_read,
+            hermes::hermes_cron_config_save,
+            hermes::hermes_sessions_maintenance_config_read,
+            hermes::hermes_sessions_maintenance_config_save,
+            hermes::hermes_updates_config_read,
+            hermes::hermes_updates_config_save,
+            hermes::hermes_logging_config_read,
+            hermes::hermes_logging_config_save,
+            hermes::hermes_approvals_config_read,
+            hermes::hermes_approvals_config_save,
+            hermes::hermes_privacy_config_read,
+            hermes::hermes_privacy_config_save,
+            hermes::hermes_browser_config_read,
+            hermes::hermes_browser_config_save,
+            hermes::hermes_web_config_read,
+            hermes::hermes_web_config_save,
+            hermes::hermes_lsp_config_read,
+            hermes::hermes_lsp_config_save,
+            hermes::hermes_model_catalog_config_read,
+            hermes::hermes_model_catalog_config_save,
+            hermes::hermes_x_search_config_read,
+            hermes::hermes_x_search_config_save,
+            hermes::hermes_context_config_read,
+            hermes::hermes_context_config_save,
+            hermes::hermes_stt_config_read,
+            hermes::hermes_stt_config_save,
+            hermes::hermes_tts_voice_config_read,
+            hermes::hermes_tts_voice_config_save,
+            hermes::hermes_terminal_config_read,
+            hermes::hermes_terminal_config_save,
+            hermes::hermes_lazy_deps_features,
+            hermes::hermes_lazy_deps_status,
+            hermes::hermes_lazy_deps_ensure,
             hermes::hermes_fetch_models,
             hermes::hermes_update_model,
             hermes::hermes_detect_environments,
+            hermes_providers::hermes_list_providers,
+            hermes::hermes_env_read_unmanaged,
+            hermes::hermes_env_set,
+            hermes::hermes_sync_provider,
+            hermes::hermes_env_delete,
+            hermes::hermes_env_reveal,
+            hermes::hermes_config_raw_read,
+            hermes::hermes_config_raw_write,
             hermes::hermes_set_gateway_url,
             hermes::update_hermes,
             hermes::uninstall_hermes,
             hermes::hermes_sessions_list,
+            hermes::hermes_sessions_summary_list,
+            hermes::hermes_usage_analytics,
             hermes::hermes_session_detail,
             hermes::hermes_session_delete,
             hermes::hermes_session_rename,
+            hermes::hermes_profiles_list,
+            hermes::hermes_profile_use,
             hermes::hermes_logs_list,
             hermes::hermes_logs_read,
             hermes::hermes_skills_list,
             hermes::hermes_skill_detail,
+            hermes::hermes_skill_toggle,
+            hermes::hermes_skill_files,
+            hermes::hermes_skill_write,
             hermes::hermes_memory_read,
             hermes::hermes_memory_write,
+            hermes::hermes_memory_read_all,
+            hermes::hermes_logs_download,
+            hermes::hermes_dashboard_themes,
+            hermes::hermes_dashboard_theme_set,
+            hermes::hermes_dashboard_plugins,
+            hermes::hermes_dashboard_plugins_rescan,
+            hermes::hermes_dashboard_probe,
+            hermes::hermes_dashboard_start,
+            hermes::hermes_dashboard_stop,
+            hermes::hermes_toolsets_list,
+            hermes::hermes_cron_jobs_list,
         ])
         .on_window_event(|window, event| {
             // 关闭窗口时最小化到托盘，不退出应用
@@ -251,18 +473,72 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("启动 ClawPanel 失败")
-        .run(|_app, event| {
-            if let tauri::RunEvent::Exit = event {
-                #[cfg(target_os = "windows")]
-                {
-                    // 退出时关闭 Gateway 终端窗口
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x08000000;
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/c", "taskkill", "/fi", "WINDOWTITLE eq OpenClaw Gateway"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                static STOPPING: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !STOPPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    api.prevent_exit();
+                    let app = app.clone();
+                    let code = code.unwrap_or(0);
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(12),
+                            platform::stop_official_runtimes(None),
+                        )
+                        .await;
+                        pi::shutdown();
+                        app.exit(code);
+                    });
                 }
             }
+            if matches!(event, tauri::RunEvent::Exit) {
+                pi::shutdown();
+            }
         });
+}
+
+/// 仅 debug 测试进程复用相同原生服务；生产构建没有此入口。
+#[cfg(debug_assertions)]
+pub async fn run_platform_harness() -> Result<(), String> {
+    commands::platform::run_harness().await
+}
+
+/// 启动时清理落后版本的热更新目录（issue #261）。
+///
+/// 规则：
+/// - 目录不存在：noop
+/// - 目录存在，`.version` 文件不存在：视为"版本未知"，保守清理
+///   （老版 ClawPanel 没写 .version，不清理就会永远卡在旧前端）
+/// - 目录存在，`.version >= app 版本`：保留（正常热更新场景）
+/// - 目录存在，`.version < app 版本`：清理（用户装了新 app，旧热更新残留）
+fn cleanup_stale_hot_update(dir: &std::path::Path) {
+    if !dir.exists() {
+        return;
+    }
+    let app_version = env!("CARGO_PKG_VERSION");
+    let web_version = std::fs::read_to_string(dir.join(".version"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    // 有标记且 >= app 版本：保留
+    if dir.join("index.html").is_file()
+        && !web_version.is_empty()
+        && update::version_ge(&web_version, app_version)
+    {
+        return;
+    }
+
+    // 落后或无标记：清理，让 protocol handler 回退到 asset_resolver
+    eprintln!(
+        "[clawpanel] clearing stale web-update dir (app={}, web={})",
+        app_version,
+        if web_version.is_empty() {
+            "<missing>"
+        } else {
+            web_version.as_str()
+        }
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

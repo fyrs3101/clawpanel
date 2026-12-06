@@ -80,21 +80,10 @@ const targets = [
       return content.replace(pattern, `$1${version}$2`)
     },
   },
-  {
-    file: 'docs/index.html',
-    update(content) {
-      // JSON-LD softwareVersion
-      let result = content.replace(/"softwareVersion":\s*"[^"]*"/, `"softwareVersion": "${version}"`)
-      // 下载链接中的版本号: ClawPanel_x.y.z_xxx
-      result = result.replace(/ClawPanel_\d+\.\d+\.\d+_/g, `ClawPanel_${version}_`)
-      // 版本徽标: v0.x.x 最新版
-      result = result.replace(/v\d+\.\d+\.\d+\s*最新版/, `v${version} 最新版`)
-      return result
-    },
-  },
 ]
 
 let changed = 0
+let failed = 0
 for (const { file, update } of targets) {
   const filepath = resolve(root, file)
   try {
@@ -109,7 +98,11 @@ for (const { file, update } of targets) {
     }
   } catch (e) {
     console.error(`❌ ${file}: ${e.message}`)
+    failed++
   }
 }
 
 console.log(`\n版本 ${version}，${changed ? `已同步 ${changed} 个文件` : '所有文件已是最新'}`)
+if (failed > 0) {
+  process.exitCode = 1
+}

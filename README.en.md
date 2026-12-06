@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  OpenClaw & Hermes Agent Management Panel with Built-in AI Assistant — Multi-Engine AI Framework Management
+  Multi-Engine AI Agent Management Panel with Built-in AI Assistant — OpenClaw, Hermes, DSH, OpenCode & Pi
 </p>
 
 <p align="center">
@@ -28,36 +28,25 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel Feature Showcase">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel model configuration demo">
 </p>
 
-ClawPanel is a visual management panel supporting multiple AI Agent frameworks, currently with [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation) and [Hermes Agent](https://github.com/nousresearch/hermes-agent) dual-engine support. It features a **built-in intelligent AI assistant** that helps you install, auto-diagnose configurations, troubleshoot issues, and fix errors. 8 tools + 4 modes + interactive Q&A — easy to manage for beginners and experts alike.
+ClawPanel is a visual management panel for multiple AI Agent frameworks, currently supporting [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), and experimental [Pi](https://github.com/earendil-works/pi). It features a **built-in intelligent AI assistant** that helps you install, auto-diagnose configurations, troubleshoot issues, and fix errors. 8 tools + 4 modes + interactive Q&A — easy to manage for beginners and experts alike.
 
-> 🌐 **Website**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Download**: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **Website**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Download**: [Official Download Center](https://claw.qt.cool/download) | 📚 **Docs**: [Documentation index](docs/index.md) | Fallback: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
 
-### 🎁 QingchenCloud AI API
+### 🌐 Website account and official models
 
-> Internal technical testing platform, open for selected users. Sign in daily to earn credits.
-
-<p align="center">
-  <a href="https://gpt.qt.cool"><img src="https://img.shields.io/badge/🔑 QingchenCloud AI-gpt.qt.cool-6366f1?style=for-the-badge" alt="QingchenCloud AI"></a>
-</p>
-
-- **Daily Sign-in Credits** — Sign in daily + invite friends to earn test credits
-- **OpenAI-Compatible API** — Seamless integration with OpenClaw, plug and play
-- **Resource Policy** — Rate limiting + request caps, may queue during peak hours
-- **Model Availability** — Models/APIs subject to actual page display, may rotate versions
-
-> ⚠️ **Compliance**: This platform is for technical testing only. Illegal use or circumventing security mechanisms is prohibited. Keep your API Key secure. Rules subject to latest platform policies.
+[claw.qt.cool](https://claw.qt.cool) is the official ClawPanel website. Connect your website account in the desktop app to use **official models** in the built-in assistant. The account page adds them to the OpenClaw model list or configures a dedicated connection for Hermes, DeepSeek Harness, OpenCode and Pi. Credits, usage and referral rewards are managed on the website. Your own keys and local configuration stay independent and can be switched at any time; you can also skip sign-in and keep using your own key.
 
 ### 🔥 Dev Board / Embedded Device Support
 
 ClawPanel provides a **pure Web deployment mode** (zero GUI dependency), natively compatible with ARM64 boards:
 
 - **Orange Pi / Raspberry Pi / RK3588** — `npm run serve` to run
-- **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
+- **Docker ARM64** — build locally from the repository Dockerfile; see the [ARM deployment guide](docs/armbian-deploy.md)
 - **Armbian / Debian / Ubuntu Server** — Auto-detect architecture
-- No Rust / Tauri / GUI needed — **only Node.js 18+ required**
+- No Rust / Tauri / GUI needed. The basic Web backend requires **Node.js 18+**; full engine development and validation are recommended on Node.js 24.16.0+ (24.x), while OpenClaw is checked against the installed package's `engines.node` requirement.
 
 > 📖 See [Armbian Deployment Guide](docs/armbian-deploy.md) | [Web Dev Mode](#web-version-no-rusttauri-required)
 
@@ -68,6 +57,8 @@ A community of passionate AI Agent developers and enthusiasts — join us!
 <p align="center">
   <a href="https://discord.gg/U9AttmsNHh"><strong>Discord</strong></a>
   &nbsp;·&nbsp;
+  <a href="https://t.me/clawpanel"><strong>Telegram</strong></a>
+  &nbsp;·&nbsp;
   <a href="https://github.com/qingchencloud/clawpanel/discussions"><strong>Discussions</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>Report Issue</strong></a>
@@ -76,11 +67,13 @@ A community of passionate AI Agent developers and enthusiasts — join us!
 ## Features
 
 - **🤖 AI Assistant (New)** — Built-in AI assistant, 4 modes + 8 tools + interactive Q&A. See [AI Assistant Highlights](#-ai-assistant-highlights)
-- **🧩 Multi-Engine Architecture** — Supports both OpenClaw and Hermes Agent dual engines, freely switchable, independently managed
+- **🧩 Multi-Engine Architecture** — Supports OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode, and experimental Pi; engines are switchable and independently managed
 - **🤖 Hermes Agent Chat** — Built-in Hermes Agent chat interface with tool call visualization, file system access toggle, SSE streaming output
+- **🧪 Pi Workbench (Experimental)** — Managed Pi runtime, shared model channels, streaming sessions, and per-call tool approvals; see the [Pi guide](docs/pi-integration.en.md)
+- **💻 OpenCode Workbench** — Managed install/update/uninstall flow, shared model-channel synchronization, and an embedded OpenCode workbench; see the [OpenCode guide](docs/opencode.md)
 - **🖼️ Image Recognition** — Paste screenshots or drag images, AI auto-analyzes, multimodal conversations
 - **Dashboard** — System overview, real-time service monitoring, quick actions
-- **Service Management** — OpenClaw / Hermes Gateway start/stop, version detection & one-click upgrade, config backup & restore
+- **Service Management** — OpenClaw Gateway plus independent engine install/update/uninstall, version detection, config backup & restore
 - **Model Configuration** — Multi-provider management, model CRUD, batch connectivity tests, latency detection, drag-to-reorder, auto-save + undo
 - **Gateway Configuration** — Port, access scope (localhost/LAN), auth Token, Tailscale networking
 - **Messaging Channels** — Unified Telegram, Discord, Feishu, DingTalk, QQ management, multi-Agent binding per platform
@@ -91,13 +84,12 @@ A community of passionate AI Agent developers and enthusiasts — join us!
 - **Cron Jobs** — Cron-based scheduled execution, multi-channel delivery
 - **Log Viewer** — Multi-source real-time logs with keyword search
 - **Memory Management** — Memory file view/edit, categorized management, ZIP export, Agent switching
-- **QingchenCloud AI API** — Internal testing platform, OpenAI-compatible, daily sign-in credits
 - **Extensions** — cftunnel tunnel management, ClawApp status monitoring
 - **About** — Version info, community links, related projects, one-click upgrade
 
 ## Download & Install
 
-Go to [Releases](https://github.com/qingchencloud/clawpanel/releases/latest) for the latest version:
+Go to the [official download center](https://claw.qt.cool/download) for the latest version. It auto-detects your OS and also lets you pick Windows, macOS, or Linux packages manually. GitHub Releases remain available as a fallback.
 
 ### macOS
 
@@ -136,21 +128,21 @@ Visit `http://YOUR_SERVER_IP:1420` after deployment. 📖 [Linux Deployment Guid
 ```bash
 docker run -d --name clawpanel --restart unless-stopped \
   -p 1420:1420 -v clawpanel-data:/root/.openclaw \
-  node:22-slim \
+  node:24.16.0-slim \
   sh -c "apt-get update && apt-get install -y git && \
-    npm install -g @qingchencloud/openclaw-zh --registry https://registry.npmmirror.com && \
+    npm install -g openclaw@2026.11.5 --registry https://registry.npmmirror.com && \
     git clone https://github.com/qingchencloud/clawpanel.git /app && \
-    cd /app && npm install && npm run build && npm run serve"
+    cd /app && npm ci && npm run build && npm run serve"
 ```
 
 📖 [Docker Deployment Guide](docs/docker-deploy.md)
 
 ## Quick Start
 
-1. **Initial Setup** — First launch auto-detects Node.js, Git, OpenClaw. One-click install if missing.
-2. **Configure Models** — Add AI providers (DeepSeek, MiniMax, OpenAI, Ollama, etc.) with API keys. Test connectivity.
-3. **Start Gateway** — Go to Service Management, click Start. Green status = ready.
-4. **Start Chatting** — Go to Live Chat, select model, start conversation with streaming & Markdown.
+1. **Initial Setup** — Choose an engine from the left selector and complete its runtime setup.
+2. **Configure Models** — Save providers under **General → Model Channels**, then explicitly sync each channel to the target engine.
+3. **Start the Runtime** — OpenClaw uses Gateway; DSH, OpenCode and Pi are managed independently from their own runtime pages.
+4. **Start Working** — Open Live Chat or an engine workbench, select a model, and verify a complete test response.
 
 ## 🤖 AI Assistant Highlights
 
@@ -200,6 +192,29 @@ npm run tauri build      # Production
 npm run dev              # Dev with hot reload
 npm run build && npm run serve  # Production
 ```
+
+## FAQ
+
+### Legacy Frontend Hot Update Files / Rolling Back to Built-in Version
+
+Current ClawPanel desktop updates use full installers downloaded from the official site. The frontend hot update directory is kept only for compatibility with old installations and rollback handling. If you used the old hot update path, files are stored at:
+
+| OS | Path |
+|----|------|
+| Windows | `%USERPROFILE%\.openclaw\clawpanel\web-update\` |
+| macOS / Linux | `~/.openclaw/clawpanel/web-update/` |
+
+If the UI looks broken or you want to revert to the frontend bundled with the installer, delete that directory and restart:
+
+```bash
+# macOS / Linux
+rm -rf ~/.openclaw/clawpanel/web-update
+
+# Windows PowerShell
+Remove-Item -Recurse -Force "$env:USERPROFILE\.openclaw\clawpanel\web-update"
+```
+
+After restarting ClawPanel, the built-in frontend resources will be used automatically.
 
 ## Related Projects
 

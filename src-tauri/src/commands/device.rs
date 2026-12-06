@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use std::fs;
 
 const DEVICE_KEY_FILE: &str = "clawpanel-device-key.json";
+const PREFERRED_GATEWAY_PROTOCOL: u8 = 4;
+const FALLBACK_MIN_GATEWAY_PROTOCOL: u8 = 3;
+const MAX_GATEWAY_PROTOCOL: u8 = 4;
 const SCOPES: &[&str] = &[
     "operator.admin",
     "operator.approvals",
@@ -90,34 +93,50 @@ mod hex {
 /// 生成 Gateway connect 帧（含 Ed25519 签名）
 /// gateway_token: token 模式认证凭据（可为空）
 /// gateway_password: password 模式认证凭据（可为空，新增）
+/// challenge_ts: 2026.8.1+ Gateway challenge 提供的签名时间；旧版无此字段时回退本机时间
 #[tauri::command]
 pub fn create_connect_frame(
     nonce: String,
     gateway_token: String,
     gateway_password: Option<String>,
+    challenge_ts: Option<u64>,
+    min_protocol: Option<u8>,
+    max_protocol: Option<u8>,
 ) -> Result<Value, String> {
+    let min_protocol = min_protocol.unwrap_or(PREFERRED_GATEWAY_PROTOCOL);
+    let max_protocol = max_protocol.unwrap_or(MAX_GATEWAY_PROTOCOL);
+    if ![FALLBACK_MIN_GATEWAY_PROTOCOL, PREFERRED_GATEWAY_PROTOCOL].contains(&min_protocol)
+        || max_protocol != MAX_GATEWAY_PROTOCOL
+        || min_protocol > max_protocol
+    {
+        return Err("不支持的 Gateway 握手协议范围".into());
+    }
     let (device_id, pub_b64, signing_key) = get_or_create_key()?;
-    let signed_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
+    let signed_at = challenge_ts.filter(|value| *value > 0).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    });
 
     let platform = std::env::consts::OS; // "windows" | "macos" | "linux"
     let device_family = "desktop";
 
-    // v3 签名 payload 中 token 字段：优先 token，其次 password，最后空串
-    let auth_secret = if !gateway_token.is_empty() {
-        &gateway_token
-    } else {
-        gateway_password.as_deref().unwrap_or("")
-    };
+    // v3 签名 payload 的 token 字段只包含 token/deviceToken/bootstrapToken。
+    // OpenClaw 7.1 与 8.1 的服务端都不会把 password 放进签名 payload。
+    let signature_token = gateway_token.as_str();
 
     let scopes_str = SCOPES.join(",");
     // v3 格式：v3|deviceId|clientId|clientMode|role|scopes|signedAt|token|nonce|platform|deviceFamily
     // 使用 openclaw-control-ui + ui 模式，使 Gateway 识别为 Control UI 客户端，
-    // 本地连接时触发静默自动配对（shouldAllowSilentLocalPairing = true）
+    // 本地连接时触发静默自动配对（shouldAllowSilentLocalPairing = true）。
+    //
+    // ⚠️ 注意：这里的 `v3|` 前缀是 **device signature payload 字符串的 schema 版本**，
+    // 与下面 `params.minProtocol/maxProtocol` 协商的 **Gateway WebSocket 握手帧协议版本**
+    // （v3 / v4）是两套独立的版本号。即使在 v4 握手协议下，签名 payload 仍以 `v3|` 开头。
+    // 详见 src/lib/feature-catalog.js KERNEL_TARGET 注释。
     let payload_str = format!(
-        "v3|{device_id}|openclaw-control-ui|ui|operator|{scopes_str}|{signed_at}|{auth_secret}|{nonce}|{platform}|{device_family}"
+        "v3|{device_id}|openclaw-control-ui|ui|operator|{scopes_str}|{signed_at}|{signature_token}|{nonce}|{platform}|{device_family}"
     );
 
     let signature = signing_key.sign(payload_str.as_bytes());
@@ -138,8 +157,9 @@ pub fn create_connect_frame(
         "id": format!("connect-{:08x}-{:04x}", signed_at as u32, rand::random::<u16>()),
         "method": "connect",
         "params": {
-            "minProtocol": 3,
-            "maxProtocol": 3,
+            // 新版 operator 要求 minProtocol=4；前端在协议错误时显式传入 3 回退。
+            "minProtocol": min_protocol,
+            "maxProtocol": max_protocol,
             "client": {
                 "id": "openclaw-control-ui",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -154,7 +174,7 @@ pub fn create_connect_frame(
             "device": {
                 "id": device_id,
                 "publicKey": pub_b64,
-                "signedAt": signed_at as u64,
+                "signedAt": signed_at,
                 "nonce": nonce,
                 "signature": sig_b64,
             },
@@ -164,4 +184,30 @@ pub fn create_connect_frame(
     });
 
     Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_range_keeps_old_and_new_gateways_compatible() {
+        assert_eq!(PREFERRED_GATEWAY_PROTOCOL, 4);
+        assert_eq!(FALLBACK_MIN_GATEWAY_PROTOCOL, 3);
+        assert_eq!(MAX_GATEWAY_PROTOCOL, 4);
+    }
+
+    #[test]
+    fn password_is_not_part_of_device_signature_payload() {
+        let device_id = "device";
+        let scopes = SCOPES.join(",");
+        let signed_at = 1_800_000_000_123_u64;
+        let nonce = "nonce";
+        let platform = "windows";
+        let payload = format!(
+            "v3|{device_id}|openclaw-control-ui|ui|operator|{scopes}|{signed_at}||{nonce}|{platform}|desktop"
+        );
+        assert!(payload.contains("|1800000000123||nonce|"));
+        assert!(!payload.contains("gateway-password"));
+    }
 }

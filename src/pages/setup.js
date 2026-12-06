@@ -2,7 +2,7 @@
  * 初始设置页面 — openclaw 未安装时的引导
  * 自动检测环境 → 版本选择 → 一键安装 → 自动跳转
  */
-import { api, invalidate } from '../lib/tauri-api.js'
+import { api, invalidate, isTauriRuntime, safeTauriListen } from '../lib/tauri-api.js'
 import { showConfirm, showUpgradeModal } from '../components/modal.js'
 import { toast } from '../components/toast.js'
 import { setUpgrading, isMacPlatform } from '../lib/app-state.js'
@@ -22,6 +22,7 @@ function escapeHtml(str) {
 
 function openclawSourceLabel(src) {
   return ({
+    portable: t('dashboard.cliSourcePortable'),
     standalone: t('dashboard.cliSourceStandalone'),
     'npm-zh': t('dashboard.cliSourceNpmZh'),
     'npm-official': t('dashboard.cliSourceNpmOfficial'),
@@ -48,6 +49,40 @@ function buildStatusMeta(...parts) {
     .map(part => String(part || '').trim())
     .filter(Boolean)
     .join(' · ')
+}
+
+function isWindowsPlatform() {
+  return navigator.platform?.startsWith('Win') || navigator.userAgent?.includes('Windows')
+}
+
+function isLinuxPlatform() {
+  return navigator.platform?.toLowerCase().includes('linux') || navigator.userAgent?.toLowerCase().includes('linux')
+}
+
+function canAutoUpgradeNode() {
+  return isTauriRuntime() && isWindowsPlatform()
+}
+
+function nodeRuntimeHint(nodeTooOld) {
+  if (!nodeTooOld) return t('setup.winNodeHint')
+  if (isWindowsPlatform()) return t('setup.winNodeUpgradeHint')
+  if (isMacPlatform()) return t('setup.macNodeUpgradeHint')
+  if (isLinuxPlatform()) return t('setup.linuxNodeUpgradeHint')
+  return t('setup.genericNodeUpgradeHint')
+}
+
+function nodePathPlaceholder() {
+  if (isMacPlatform()) return '/usr/local/bin'
+  if (isLinuxPlatform()) return '/usr/bin'
+  return 'F:\\AI\\Node'
+}
+
+function normalizeNodeUpgradeLog(line) {
+  const text = String(line || '').trimEnd()
+  if (!text.trim()) return null
+  if (/[█▓▒░]/.test(text)) return null
+  if (/^[\s\\|/\-]+$/.test(text)) return null
+  return text
 }
 
 function renderDetectionHint(pathValue, sourceLabel = '') {
@@ -93,6 +128,7 @@ export async function render() {
                 <span class="setup-hero-site-value">claw.qt.cool</span>
               </a>
             </div>
+            <div id="setup-portable-badge" style="display:none;margin-top:8px"></div>
           </div>
         </div>
         <div class="setup-hero-actions">
@@ -108,7 +144,54 @@ export async function render() {
   `
 
   page.querySelector('#btn-recheck').addEventListener('click', () => runDetect(page))
-  runDetect(page)
+
+  // 便携模式徽标：enabled 才显示；状态在进程生命周期内固定，接口失败静默
+  api.getPortableStatus().then(st => {
+    if (!st?.enabled) return
+    const el = page.querySelector('#setup-portable-badge')
+    if (!el) return
+    const warnings = (st.warnings || []).map(w => {
+      if (w === 'node-missing') return t('setup.portableWarnNode')
+      if (w === 'cli-missing') return t('setup.portableWarnCli')
+      if (w === 'hermes-cli-missing') return t('setup.portableWarnHermesCli')
+      if (typeof w === 'string' && w.startsWith('absolute-path:')) {
+        return t('setup.portableWarnAbsPath', { field: w.slice('absolute-path:'.length) })
+      }
+      return String(w)
+    })
+    el.style.display = 'block'
+    el.innerHTML = `
+      <span style="display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;background:var(--accent-soft, rgba(99,102,241,.12));color:var(--accent, #6366f1);font-size:12px;font-weight:600" title="${escapeHtml(st.root || '')}">
+        💾 ${t('setup.portableBadge')} · ${escapeHtml(st.root || '')}
+      </span>
+      ${warnings.length ? `<div style="margin-top:4px;font-size:12px;color:var(--warning)">${warnings.map(escapeHtml).join('<br>')}</div>` : ''}
+    `
+  }).catch(() => {})
+
+  // #Compat-4: 用户在浏览器里手动装完 Node.js 后切回 panel，或用户装完 Git/OpenClaw
+  // 后 app 失焦又重新获得焦点时，自动重新检测，避免「装完不识别」。
+  // handler 自带 guard：page 从 DOM 移除后自动卸载监听器，防止跨页面泄漏。
+  // 同时监听 visibilitychange（tab 切换）和 window focus（桌面端窗口激活），兜底不同平台行为。
+  let _lastRedetectAt = 0
+  const onVisibilityChange = () => {
+    if (!page.isConnected) {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('focus', onVisibilityChange)
+      return
+    }
+    if (document.visibilityState !== 'visible') return
+    // 3 秒内不重复触发（避免 focus + visibilitychange 同时连发）
+    const now = Date.now()
+    if (now - _lastRedetectAt < 3000) return
+    _lastRedetectAt = now
+    // 聚焦重检走 silent：需要刷新缓存（可能刚装完 Node/Git），但不清空已渲染内容
+    runDetect(page, { silent: true })
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('focus', onVisibilityChange)
+
+  // 首次进入：跳过缓存清理，尽快出首屏
+  runDetect(page, { fresh: false })
   return page
 }
 
@@ -157,50 +240,86 @@ async function promptRestart(msg) {
   }
 }
 
-async function runDetect(page) {
+// 检测序号：并发触发（首次加载 / 重新检测 / 窗口聚焦）时，只允许最新一次的结果上屏
+let _detectSeq = 0
+
+async function runDetect(page, { fresh = true, silent = false } = {}) {
+  const seq = ++_detectSeq
   const stepsEl = page.querySelector('#setup-steps')
-  stepsEl.innerHTML = `
-    <div class="stat-card loading-placeholder" style="height:48px"></div>
-    <div class="stat-card loading-placeholder" style="height:48px;margin-top:8px"></div>
-    <div class="stat-card loading-placeholder" style="height:48px;margin-top:8px"></div>
-    <div class="stat-card loading-placeholder" style="height:48px;margin-top:8px"></div>
-  `
-  // 清除缓存，确保拿到最新检测结果
-  invalidate('get_version_info', 'check_node', 'check_git', 'get_services_status', 'check_installation')
-  // 并行检测 Node.js、Git、OpenClaw CLI、配置文件
-  const [nodeRes, gitRes, clawRes, configRes, versionRes] = await Promise.allSettled([
-    api.checkNode(),
-    api.checkGit(),
-    api.getServicesStatus(),
-    api.checkInstallation(),
-    api.getVersionInfo(),
-  ])
-
-  const node = nodeRes.status === 'fulfilled' ? nodeRes.value : { installed: false }
-  const git = gitRes.status === 'fulfilled' ? gitRes.value : { installed: false }
-  const cliOk = clawRes.status === 'fulfilled'
-    && clawRes.value?.length > 0
-    && clawRes.value[0]?.cli_installed !== false
-  let config = configRes.status === 'fulfilled' ? configRes.value : { installed: false }
-  const version = versionRes.status === 'fulfilled' ? versionRes.value : null
-
-  // Git 已安装时，自动配置 HTTPS 替代 SSH（静默执行）
-  if (git.installed) {
-    api.configureGitHttps().catch(() => {})
+  // silent（窗口聚焦触发的后台重检）：保留已渲染的步骤卡片，检测完成后原地更新，
+  // 不再每次聚焦都清成骨架屏，避免"一直在检测"的观感
+  const hasRenderedContent = stepsEl.children.length > 0 && !stepsEl.querySelector('.loading-placeholder')
+  if (!silent || !hasRenderedContent) {
+    stepsEl.innerHTML = `
+      <div class="stat-card loading-placeholder" style="height:48px"></div>
+      <div class="stat-card loading-placeholder" style="height:48px;margin-top:8px"></div>
+      <div class="stat-card loading-placeholder" style="height:48px;margin-top:8px"></div>
+      <div class="stat-card loading-placeholder" style="height:48px;margin-top:8px"></div>
+    `
   }
-
-  const nodeOk = node.installed
-  const allOk = nodeOk && cliOk && config.installed
-
-  // 全部通过 → 自动跳转到仪表盘
-  if (allOk) {
-    const engine = getActiveEngine()
-    if (engine?.detect) await engine.detect()
-    window.location.hash = '/dashboard'
-    return
+  // 首次进入页面（fresh=false）跳过缓存清理：进程刚启动时 PATH 缓存是新鲜的，
+  // 还能复用启动流程已缓存的检测结果，让首屏尽快出现；
+  // 手动「重新检测」、窗口聚焦重检和安装后的重试仍然完整清理（fresh=true）。
+  if (fresh) {
+    // 清除前端 invoke 缓存
+    invalidate('get_version_info', 'check_node', 'check_git', 'get_services_status', 'check_installation')
+    // #Compat-4: 同步刷新 Rust 端 PATH 缓存 + CLI 检测缓存
+    // 用户手动装完 Node.js/Git 后，Tauri 进程的 PATH 仍是启动时快照，且 enhanced_path 有缓存。
+    // 必须先调此命令扫描文件系统新装路径，才能让 where/which 找到新二进制。
+    try { await api.invalidatePathCache() } catch {}
   }
+  try {
+    // 版本信息包含 npm registry 网络查询与全盘安装扫描，是最慢的一项；
+    // 步骤卡片的通过/失败判定不依赖它，先用本地检测结果渲染，版本详情返回后再补充
+    const versionPromise = api.getVersionInfo().catch(() => null)
+    // 并行检测 Node.js、Git、OpenClaw CLI、配置文件
+    const [nodeRes, gitRes, clawRes, configRes] = await Promise.allSettled([
+      api.checkNode(),
+      api.checkGit(),
+      api.getServicesStatus(),
+      api.checkInstallation(),
+    ])
+    if (seq !== _detectSeq || !page.isConnected) return
 
-  renderSteps(page, { node, git, cliOk, config, version })
+    const node = nodeRes.status === 'fulfilled' ? nodeRes.value : { installed: false }
+    const git = gitRes.status === 'fulfilled' ? gitRes.value : { installed: false }
+    const cliOk = clawRes.status === 'fulfilled'
+      && clawRes.value?.length > 0
+      && clawRes.value[0]?.cli_installed !== false
+    let config = configRes.status === 'fulfilled' ? configRes.value : { installed: false }
+
+    // Git 已安装时，自动配置 HTTPS 替代 SSH（静默执行）
+    if (git.installed) {
+      api.configureGitHttps().catch(() => {})
+    }
+
+    const nodeOk = node.installed && node.compatible !== false
+    const allOk = nodeOk && cliOk && config.installed
+
+    // 全部通过 → 自动跳转到仪表盘
+    if (allOk) {
+      const engine = getActiveEngine()
+      if (engine?.detect) await engine.detect()
+      window.location.hash = '/dashboard'
+      return
+    }
+
+    renderSteps(page, { node, git, cliOk, config, version: null })
+
+    const version = await versionPromise
+    if (seq !== _detectSeq || !page.isConnected || !version) return
+    renderSteps(page, { node, git, cliOk, config, version })
+  } catch (error) {
+    // 兜底：任何异常都不能让骨架屏永久残留
+    console.error('[setup] 环境检测失败', error)
+    if (seq !== _detectSeq || !page.isConnected) return
+    stepsEl.innerHTML = `
+      <div class="stat-card" style="padding:16px;color:var(--error)">
+        ${escapeHtml(error?.message || String(error))}
+        <div style="margin-top:8px;font-size:12px;color:var(--text-tertiary)">${escapeHtml(t('setup.recheck'))}</div>
+      </div>
+    `
+  }
 }
 
 function stepIcon(ok) {
@@ -210,10 +329,12 @@ function stepIcon(ok) {
 
 function renderSteps(page, { node, git, cliOk, config, version }) {
   const stepsEl = page.querySelector('#setup-steps')
-  const nodeOk = node.installed
+  const nodeOk = node.installed && node.compatible !== false
   const gitOk = git?.installed || false
   const allOk = nodeOk && cliOk && config.installed
-  const nodeStatusMeta = nodeOk
+  const nodeStatusMeta = node.installed && node.compatible === false
+    ? t('setup.nodeVersionUnsupported', { version: node.version || t('common.unknown'), required: node.requiredVersion || t('common.unknown') })
+    : nodeOk
     ? buildStatusMeta(node.version || t('setup.statusReady'), node.path)
     : t('setup.statusActionNeeded')
   const gitStatusMeta = gitOk
@@ -244,29 +365,33 @@ function renderSteps(page, { node, git, cliOk, config, version }) {
 
   // 第一步：Node.js
   if (!nodeOk) {
+    const nodeTooOld = node.installed && node.compatible === false
     html += `
       <div class="config-section" style="text-align:left">
         <div class="config-section-title" style="display:flex;align-items:center;gap:4px">
           ${stepIcon(nodeOk)} ${t('setup.stepNode')}
         </div>
         <p style="color:var(--text-secondary);font-size:var(--font-size-sm);margin-bottom:var(--space-sm)">
-          ${t('setup.stepNodeHint')}
+          ${nodeTooOld ? t('setup.nodeUpgradeHint', { version: node.version || t('common.unknown'), required: node.requiredVersion || t('common.unknown') }) : t('setup.stepNodeHint')}
         </p>
-        <a class="btn btn-primary btn-sm" href="https://nodejs.org/" target="_blank" rel="noopener">${t('setup.downloadNode')}</a>
+        ${nodeTooOld && canAutoUpgradeNode()
+          ? `<button class="btn btn-primary btn-sm" id="btn-auto-install-node">${t('setup.autoUpgradeNodeBtn')}</button>`
+          : ''}
+        <a class="btn ${nodeTooOld && canAutoUpgradeNode() ? 'btn-secondary' : 'btn-primary'} btn-sm" href="https://nodejs.org/" target="_blank" rel="noopener">${nodeTooOld ? t('setup.downloadLatestNode') : t('setup.downloadNode')}</a>
         <span class="form-hint" style="margin-left:8px">${t('setup.recheckAfterInstall')}</span>
         <div style="margin-top:var(--space-sm);padding:10px 12px;background:var(--bg-tertiary);border-radius:var(--radius-sm);font-size:var(--font-size-xs);color:var(--text-secondary);line-height:1.6">
-          <strong>${t('setup.nodeInstalledButNotDetected')}</strong>
+          <strong>${nodeTooOld ? t('setup.nodeUnsupportedTitle') : t('setup.nodeInstalledButNotDetected')}</strong>
           ${isMacPlatform()
-            ? `${t('setup.macNodeHint')}<br>
+            ? `${nodeTooOld ? t('setup.macNodeUpgradeHint') : t('setup.macNodeHint')}<br>
                <code style="background:var(--bg-secondary);padding:2px 6px;border-radius:3px;user-select:all">open /Applications/ClawPanel.app</code>`
-            : `${t('setup.winNodeHint')}`
+            : `${nodeRuntimeHint(nodeTooOld)}`
           }
           <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <button class="btn btn-secondary btn-sm" id="btn-scan-node" style="font-size:11px;padding:3px 10px">${icon('search', 12)} ${t('setup.scanNodeBtn')}</button>
             <span style="color:var(--text-tertiary)">${t('setup.orManualPath')}</span>
           </div>
           <div class="setup-input-row" style="margin-top:6px">
-            <input id="input-node-path" type="text" placeholder="${isMacPlatform() ? '/usr/local/bin' : 'F:\\AI\\Node'}"
+            <input id="input-node-path" type="text" placeholder="${nodePathPlaceholder()}"
               style="flex:1;padding:4px 8px;border:1px solid var(--border-primary);border-radius:var(--radius-sm);background:var(--bg-secondary);color:var(--text-primary);font-size:11px;font-family:monospace">
             <button class="btn btn-primary btn-sm" id="btn-check-path" style="font-size:11px;padding:3px 10px">${t('setup.checkPathBtn')}</button>
           </div>
@@ -300,7 +425,7 @@ function renderSteps(page, { node, git, cliOk, config, version }) {
 
   // 第三步：OpenClaw CLI
   html += `
-    <div class="config-section" style="text-align:left;${nodeOk ? '' : 'opacity:0.65;pointer-events:none'}">
+    <div class="config-section" style="text-align:left">
       <div class="config-section-title" style="display:flex;align-items:center;gap:4px">
         ${stepIcon(cliOk)} OpenClaw CLI
       </div>
@@ -416,7 +541,7 @@ function renderSteps(page, { node, git, cliOk, config, version }) {
   }
 
   stepsEl.innerHTML = html
-  bindEvents(page, nodeOk, { node, git, cliOk, config })
+  bindEvents(page, { node, git, cliOk, config })
 }
 
 function renderInstallSection() {
@@ -467,14 +592,14 @@ function renderInstallSection() {
       </p>
       <div style="display:flex;gap:var(--space-sm);margin-bottom:var(--space-sm)">
         <label class="setup-source-option" style="flex:1;cursor:pointer">
-          <input type="radio" name="install-source" value="chinese" checked style="margin-right:6px">
+          <input type="radio" name="install-source" value="chinese" style="margin-right:6px">
           <div>
             <div style="font-weight:600;font-size:var(--font-size-sm)">${t('setup.sourceChineseLabel')}</div>
             <div style="font-size:var(--font-size-xs);color:var(--text-tertiary)">@qingchencloud/openclaw-zh</div>
           </div>
         </label>
         <label class="setup-source-option" style="flex:1;cursor:pointer">
-          <input type="radio" name="install-source" value="official" style="margin-right:6px">
+          <input type="radio" name="install-source" value="official" checked style="margin-right:6px">
           <div>
             <div style="font-weight:600;font-size:var(--font-size-sm)">${t('setup.sourceOfficialLabel')}</div>
             <div style="font-size:var(--font-size-xs);color:var(--text-tertiary)">openclaw</div>
@@ -564,6 +689,7 @@ function renderEnvironmentHint() {
 function buildSetupProblemPrompt({ node, git, cliOk, config }) {
   const problems = []
   if (!node.installed) problems.push(`- ${t('setup.promptNodeMissing')}`)
+  else if (node.compatible === false) problems.push(`- ${t('setup.promptNodeUnsupported', { version: node.version || t('common.unknown'), required: node.requiredVersion || t('common.unknown') })}`)
   else problems.push(`- ${t('setup.promptNodeOk', { version: node.version || t('common.unknown') })}`)
   if (!git?.installed) problems.push(`- ${t('setup.promptGitMissing')}`)
   else problems.push(`- ${t('setup.promptGitOk', { version: git.version || t('common.unknown') })}`)
@@ -579,7 +705,7 @@ ${problems.join('\n')}
 ${t('setup.promptOutro')}`
 }
 
-function bindEvents(page, nodeOk, detectState) {
+function bindEvents(page, detectState) {
   // 打开 AI 助手
   page.querySelector('#btn-goto-assistant')?.addEventListener('click', () => {
     window.location.hash = '/assistant'
@@ -637,6 +763,73 @@ function bindEvents(page, nodeOk, detectState) {
     } finally {
       btn.disabled = false
       btn.textContent = t('setup.autoInstallGitBtn')
+    }
+  })
+
+  // 一键安装 / 升级 Node.js
+  page.querySelector('#btn-auto-install-node')?.addEventListener('click', async () => {
+    const btn = page.querySelector('#btn-auto-install-node')
+    const yes = await showConfirm({
+      title: t('setup.nodeUpgradeConfirmTitle'),
+      message: t('setup.nodeUpgradeConfirmMessage'),
+      impact: [
+        t('setup.nodeUpgradeConfirmImpactWinget'),
+        t('setup.nodeUpgradeConfirmImpactPermission'),
+        t('setup.nodeUpgradeConfirmImpactRedetect'),
+      ],
+      confirmText: t('setup.autoUpgradeNodeBtn'),
+      cancelText: t('common.cancel'),
+      variant: 'primary',
+    })
+    if (!yes) return
+
+    const modal = showUpgradeModal(t('setup.nodeUpgradeTitle'))
+    modal.setProgressLabels({
+      preparing: t('setup.nodeUpgradePreparing'),
+      downloading: t('setup.nodeUpgradeInstalling'),
+      installing: t('setup.nodeUpgradeVerifying'),
+      done: t('setup.nodeUpgradeDone'),
+    })
+    modal.setProgress(15)
+    modal.appendLog(t('setup.nodeUpgradeStarting'))
+
+    let unlistenLog, unlistenProgress
+    const cleanup = () => {
+      setUpgrading(false)
+      unlistenLog?.()
+      unlistenProgress?.()
+    }
+    setUpgrading(true)
+    btn.disabled = true
+    btn.textContent = t('setup.upgradingNode')
+    try {
+      unlistenLog = await safeTauriListen('upgrade-log', (e) => {
+        const line = normalizeNodeUpgradeLog(e.payload)
+        if (line) modal.appendLog(line)
+      })
+      unlistenProgress = await safeTauriListen('upgrade-progress', (e) => modal.setProgress(e.payload))
+      const msg = await api.autoInstallNode()
+      modal.setProgress(100)
+      modal.setDone(msg || t('setup.nodeUpgradeSuccess'))
+      modal.setCloseText(t('common.completed'))
+      modal.appendLog(t('setup.nodeUpgradeRedetecting'))
+      modal.appendLog(t('setup.nodeUpgradeStartGatewayHint'))
+      toast(msg || t('setup.nodeUpgradeSuccess'), 'success')
+      await api.invalidatePathCache().catch(() => {})
+      setTimeout(() => runDetect(page), 800)
+    } catch (e) {
+      const errMsg = String(e?.message || e)
+      modal.setError(t('setup.nodeAutoUpgradeFailedTitle'))
+      modal.appendLog(errMsg)
+      modal.appendLog('')
+      modal.appendLog(t('setup.nodeManualInstallHint'))
+      modal.appendLog('https://nodejs.org/')
+      modal.appendLog(t('setup.nodeUpgradeRestartHint'))
+      toast(t('setup.nodeAutoUpgradeFailed', { err: errMsg }), 'error')
+      btn.disabled = false
+      btn.textContent = t('setup.autoUpgradeNodeBtn')
+    } finally {
+      cleanup()
     }
   })
 
@@ -777,19 +970,30 @@ function bindEvents(page, nodeOk, detectState) {
       if (results.length === 0) {
         resultEl.innerHTML = `<span style="color:var(--warning)">${t('setup.scanNotFound')}</span>`
       } else {
-        resultEl.innerHTML = results.map(r =>
-          `<div style="display:flex;align-items:center;gap:6px;margin-top:4px">
-            <span style="color:var(--success)">✓</span>
-            <code style="flex:1;background:var(--bg-secondary);padding:2px 6px;border-radius:3px;font-size:11px">${r.path}</code>
-            <span style="font-size:11px;color:var(--text-tertiary)">${r.version}</span>
-            <button class="btn btn-primary btn-sm btn-use-path" data-path="${r.path}" style="font-size:10px;padding:2px 8px">${t('setup.scanUseBtn')}</button>
+        resultEl.innerHTML = results.map(r => {
+          const compatible = r.compatible !== false
+          const color = compatible ? 'var(--success)' : 'var(--danger)'
+          const status = compatible
+            ? ''
+            : `<span style="font-size:11px;color:var(--danger)">${t('setup.nodeVersionTooLowShort', { required: r.requiredVersion || t('common.unknown') })}</span>`
+          return `<div style="display:flex;align-items:center;gap:6px;margin-top:4px">
+            <span style="color:${color}">${compatible ? '✓' : '✗'}</span>
+            <code style="flex:1;background:var(--bg-secondary);padding:2px 6px;border-radius:3px;font-size:11px">${escapeHtml(r.path)}</code>
+            <span style="font-size:11px;color:var(--text-tertiary)">${escapeHtml(r.version)}</span>
+            ${status}
+            <button class="btn btn-primary btn-sm btn-use-path" data-path="${escapeHtml(r.dir || r.path)}" style="font-size:10px;padding:2px 8px" ${compatible ? '' : 'disabled'}>${compatible ? t('setup.scanUseBtn') : t('setup.nodeUnavailableBtn')}</button>
           </div>`
+        }
         ).join('')
         resultEl.querySelectorAll('.btn-use-path').forEach(b => {
           b.addEventListener('click', async () => {
-            await api.saveCustomNodePath(b.dataset.path)
-            toast(t('setup.nodeSaved'), 'success')
-            setTimeout(() => runDetect(page), 300)
+            try {
+              await api.saveCustomNodePath(b.dataset.path)
+              toast(t('setup.nodeSaved'), 'success')
+              setTimeout(() => runDetect(page), 300)
+            } catch (e) {
+              toast(t('setup.nodePathSaveFailed', { err: e?.message || e }), 'error')
+            }
           })
         })
       }
@@ -812,6 +1016,10 @@ function bindEvents(page, nodeOk, detectState) {
     try {
       const result = await api.checkNodeAtPath(dir)
       if (result.installed) {
+        if (result.compatible === false) {
+          resultEl.innerHTML = `<span style="color:var(--danger)">✗ ${t('setup.nodeVersionUnsupported', { version: result.version || t('common.unknown'), required: result.requiredVersion || t('common.unknown') })}</span>`
+          return
+        }
         await api.saveCustomNodePath(dir)
         resultEl.innerHTML = `<span style="color:var(--success)">✓ ${t('setup.nodeFoundSaved', { version: result.version })}</span>`
         toast(t('setup.nodeSaved'), 'success')
@@ -940,7 +1148,7 @@ function bindEvents(page, nodeOk, detectState) {
   }
 
   function updateMethodVisibility() {
-    const source = page.querySelector('input[name="install-source"]:checked')?.value || 'chinese'
+    const source = page.querySelector('input[name="install-source"]:checked')?.value || 'official'
     if (source === 'official') {
       if (methodSection) methodSection.style.display = 'none'
       if (registrySection) registrySection.style.display = ''
@@ -958,10 +1166,10 @@ function bindEvents(page, nodeOk, detectState) {
 
   // 一键安装
   const installBtn = page.querySelector('#btn-install')
-  if (!installBtn || !nodeOk) return
+  if (!installBtn) return
 
   installBtn.addEventListener('click', async () => {
-    const source = page.querySelector('input[name="install-source"]:checked')?.value || 'chinese'
+    const source = page.querySelector('input[name="install-source"]:checked')?.value || 'official'
     const method = (source === 'official') ? 'npm' : (page.querySelector('#install-method')?.value || 'auto')
     const registry = page.querySelector('#registry-select')?.value
     const modal = showUpgradeModal(t('setup.installOpenclaw'))
@@ -1077,4 +1285,3 @@ function bindEvents(page, nodeOk, detectState) {
     }
   })
 }
-
